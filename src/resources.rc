@@ -1,0 +1,4 @@
+#include "resource.h"
+
+IDR_GARRY_PNG RCDATA "../assets/garry_portrait.png"
+IDR_RUSSO_TTF RCDATA "../assets/RussoOne-Regular.ttf"

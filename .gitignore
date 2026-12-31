@@ -1,0 +1,12 @@
+# Сборка и временные файлы
+build/
+_verify_*
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.user
+*.suo
+*.log
+whitelist.txt
+gmod_check_report.*
