@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gcheck — Отчёт</title>
+<style>
+  :root {
+    --bg: #2b2b2b;
+    --bar: #202020;
+    --tab: #262626;
+    --surf: #1d1d1d;
+    --rule: #404040;
+    --txt: #ebebeb;
+    --mut: #a2a2a2;
+    --hi: #e85c5c;
+    --hibg: #341f1f;
+    --wa: #deae48;
+    --wabg: #302819;
+    --in: #b4becc;
+    --ok: #68ba7a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--txt);
+    font: 13px/1.4 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  header {
+    background: var(--bar);
+    border-bottom: 1px solid var(--rule);
+    padding: 14px 16px;
+  }
+  .top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 10px 14px;
+  }
+  .brand {
+    font: 700 22px/1 Arial, sans-serif;
+    letter-spacing: -0.5px;
+    color: #fff;
+  }
+  .verdict {
+    font: 700 13px/1 Consolas, ui-monospace, monospace;
+  }
+  .counts {
+    font: 600 12px/1.3 Consolas, ui-monospace, monospace;
+    color: var(--mut);
+    margin-top: 8px;
+  }
+  .meta {
+    margin-top: 6px;
+    font: 12px/1.45 Consolas, ui-monospace, monospace;
+    color: var(--mut);
+    word-break: break-word;
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 10px 16px;
+    background: var(--tab);
+    border-bottom: 1px solid var(--rule);
+  }
+  input[type="search"] {
+    flex: 1 1 200px;
+    background: var(--surf);
+    color: var(--txt);
+    border: 1px solid var(--rule);
+    padding: 7px 10px;
+    font-size: 13px;
+    outline: none;
+  }
+  button {
+    background: #2e2e2e;
+    color: var(--txt);
+    border: 1px solid var(--rule);
+    padding: 6px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button.active {
+    background: #e6e6e6;
+    color: #181818;
+    border-color: #e6e6e6;
+    font-weight: 600;
+  }
+  .note {
+    margin: 12px 16px 0;
+    padding: 8px 12px;
+    background: var(--wabg);
+    border: 1px solid #6b5626;
+    color: var(--wa);
+    font-size: 12px;
+  }
+  .err {
+    margin: 24px 16px;
+    padding: 14px 16px;
+    background: var(--hibg);
+    border: 1px solid #753434;
+    color: var(--txt);
+  }
+  .wrap {
+    padding: 12px 16px 24px;
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--surf);
+    border: 1px solid var(--rule);
+    font-size: 12.5px;
+  }
+  th {
+    text-align: left;
+    background: var(--tab);
+    color: var(--mut);
+    padding: 8px 9px;
+    border-bottom: 1px solid var(--rule);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  td {
+    padding: 7px 9px;
+    border-bottom: 1px solid #2c2c2c;
+    vertical-align: top;
+    word-break: break-word;
+  }
+  tr.r2 td { background: var(--hibg); }
+  tr.r1 td { background: var(--wabg); }
+  .s2 { color: var(--hi); font-weight: 700; white-space: nowrap; }
+  .s1 { color: var(--wa); font-weight: 700; white-space: nowrap; }
+  .s0 { color: var(--in); white-space: nowrap; }
+  .mono { font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; color: var(--mut); }
+  footer {
+    padding: 0 16px 20px;
+    font: 11.5px/1.4 Consolas, ui-monospace, monospace;
+    color: var(--mut);
+  }
+  @media (max-width: 680px) {
+    thead { display: none; }
+    tr, td { display: block; width: 100%; }
+    td { border-bottom: 0; padding: 3px 10px; }
+    tr { border-bottom: 1px solid var(--rule); padding: 6px 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <span class="brand">gcheck</span>
+    <span id="verdict" class="verdict">ЗАГРУЗКА…</span>
+  </div>
+  <div id="counts" class="counts"></div>
+  <div id="meta" class="meta"></div>
+</header>
+<div class="toolbar">
+  <input id="q" type="search" placeholder="Поиск по объекту, разделу, описанию, пути...">
+  <button data-f="all" class="active">Все</button>
+  <button data-f="2">HIGH</button>
+  <button data-f="1">WARN+</button>
+</div>
+<div id="notice"></div>
+<div id="content" class="wrap"></div>
+<footer id="ftr">Данные переданы в #fragment ссылки и расшифрованы локально в браузере (на сервер GitHub ничего не отправляется).</footer>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const b64urlToBytes = s => {
+    s = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+  const showErr = msg => {
+    $('verdict').textContent = 'НЕТ ДАННЫХ';
+    $('verdict').style.color = '#e85c5c';
+    const d = document.createElement('div');
+    d.className = 'err';
+    d.textContent = msg;
+    $('content').innerHTML = '';
+    $('content').appendChild(d);
+  };
+  async function inflateRaw(bytes) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Браузер не поддерживает DecompressionStream. Обновите Chrome / Safari / Firefox.');
+    }
+    const ds = new DecompressionStream('deflate-raw');
+    const w = ds.writable.getWriter();
+    w.write(bytes);
+    w.close();
+    return await new Response(ds.readable).text();
+  }
+  const RISK_TXT = ['INFO', 'WARN', 'HIGH'];
+  let rows = [];
+  let filter = 'all';
+
+  function renderTable() {
+    const q = $('q').value.trim().toLowerCase();
+    const filtered = rows.filter(r => {
+      const rv = r[0] | 0;
+      if (filter === '2' && rv !== 2) return false;
+      if (filter === '1' && rv < 1) return false;
+      if (!q) return true;
+      return r.slice(1).some(v => String(v || '').toLowerCase().includes(q));
+    });
+    const wrap = $('content');
+    wrap.innerHTML = '';
+    if (!filtered.length) {
+      const p = document.createElement('p');
+      p.className = 'meta';
+      p.textContent = 'По выбранному фильтру записей нет.';
+      wrap.appendChild(p);
+      return;
+    }
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    ['Статус', 'Источник', 'Объект', 'Описание', 'Путь / URL'].forEach(t => {
+      const th = document.createElement('th');
+      th.textContent = t;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    for (const r of filtered) {
+      const rv = Math.max(0, Math.min(2, r[0] | 0));
+      const tr = document.createElement('tr');
+      tr.className = 'r' + rv;
+      const td0 = document.createElement('td');
+      td0.className = 's' + rv;
+      td0.textContent = RISK_TXT[rv];
+      tr.appendChild(td0);
+      for (let i = 1; i <= 4; i++) {
+        const td = document.createElement('td');
+        if (i === 4) td.className = 'mono';
+        td.textContent = r[i] || '';
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+  }
+
+  async function main() {
+    const hash = location.hash ? location.hash.slice(1).trim() : '';
+    if (!hash) {
+      showErr('В ссылке нет данных отчёта. Отсканируйте QR-код из окна gcheck после завершения проверки.');
+      return;
+    }
+    let data;
+    try {
+      const text = await inflateRaw(b64urlToBytes(hash));
+      data = JSON.parse(text);
+    } catch (e) {
+      showErr('Не удалось расшифровать отчёт: ' + (e && e.message ? e.message : e));
+      return;
+    }
+    const h = data.h | 0, w = data.w | 0, inf = data.i | 0, ok = data.o | 0;
+    const verd = h > 0 ? 'HIGH DETECTED' : (w > 0 ? 'WARNINGS FOUND' : 'CLEAN');
+    $('verdict').textContent = verd;
+    $('verdict').style.color = h > 0 ? '#e85c5c' : (w > 0 ? '#deae48' : '#68ba7a');
+    $('counts').textContent = `HIGH: ${h}   WARN: ${w}   INFO: ${inf}   OK: ${ok}`;
+
+    const parts = [];
+    if (data.t) parts.push(data.t);
+    if (data.b) parts.push(`ветка: ${data.b}${data.id ? ' (' + data.id + ')' : ''}`);
+    if (data.bl) parts.push(`база: ${data.bl}`);
+    if (data.up) parts.push(`uptime: ${data.up}`);
+    parts.push(`admin: ${data.a ? 'да' : 'нет'}`);
+    if (data.n) parts.push(`nonce: ${data.n}`);
+    if (data.s) parts.push(`exe SHA: ${data.s}`);
+    if (data.c) parts.push(`отчёт SHA: ${data.c}`);
+    $('meta').textContent = parts.join(' | ');
+
+    rows = Array.isArray(data.r) ? data.r : [];
+    const totalImp = data.e | 0;
+    if (totalImp > rows.length) {
+      const n = document.createElement('div');
+      n.className = 'note';
+      n.textContent = `В QR-код поместились ${rows.length} из ${totalImp} важных записей (приоритет: HIGH → WARN → INFO). Для полного списка откройте HTML-файл на ПК.`;
+      $('notice').appendChild(n);
+    }
+    document.querySelectorAll('.toolbar button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.toolbar button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        filter = btn.dataset.f;
+        renderTable();
+      });
+    });
+    $('q').addEventListener('input', renderTable);
+    renderTable();
+  }
+  main();
+})();
+</script>
+</body>
+</html>
