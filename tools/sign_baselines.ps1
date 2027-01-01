@@ -104,7 +104,7 @@ function Test-PathInsideDir([string]$candidatePath, [string]$dirPath) {
     return $fullCand.StartsWith($fullDir, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-$modes = @($GenerateKey.IsPresent, $Sign.IsPresent, $Verify.IsPresent) | Where-Object { $_ }
+$modes = @(@($GenerateKey.IsPresent, $Sign.IsPresent, $Verify.IsPresent) | Where-Object { $_ })
 if ($modes.Count -ne 1) {
     throw "Specify exactly one mode: -GenerateKey, -Sign, or -Verify."
 }
@@ -197,7 +197,7 @@ if ($Sign) {
     $cngKey = [System.Security.Cryptography.CngKey]::Import($privBlob, [System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
     $ecdsa = New-Object System.Security.Cryptography.ECDsaCng($cngKey)
     try {
-        $files = Get-ChildItem -LiteralPath $BaselinesDir -Filter "*.txt" -File | Sort-Object Name
+        $files = @(Get-ChildItem -LiteralPath $BaselinesDir -Filter "*.txt" -File | Sort-Object Name)
         if ($files.Count -eq 0) {
             throw "No *.txt baseline files found in $BaselinesDir"
         }
@@ -231,7 +231,7 @@ if ($Verify) {
     $cngKey = [System.Security.Cryptography.CngKey]::Import($pubBlob, [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
     $ecdsa = New-Object System.Security.Cryptography.ECDsaCng($cngKey)
     try {
-        $files = Get-ChildItem -LiteralPath $BaselinesDir -Filter "*.txt" -File | Sort-Object Name
+        $files = @(Get-ChildItem -LiteralPath $BaselinesDir -Filter "*.txt" -File | Sort-Object Name)
         if ($files.Count -eq 0) {
             throw "No *.txt baseline files found in $BaselinesDir"
         }
