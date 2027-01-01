@@ -31,8 +31,12 @@ struct CheatMatchResult {
         return strongNames.size() + shortNames.size() +
                strongKeywords.size() + genericKeywords.size();
     }
+    void Deduplicate();
     std::string FormatSummary() const;
 };
+
+// Единый источник строковых сигнатур читов для сканера памяти (memory_adv.cpp)
+std::vector<std::string> GetStrongMemoryCheatStrings();
 
 // Проверка строки (имени файла, пути или процесса) по встроенной базе читов и ключевых слов
 CheatMatchResult MatchCheatIndicators(const std::wstring& text);
@@ -75,13 +79,17 @@ struct UserFileFinding {
     std::string reason;
 };
 
-std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checkerExeDir);
+std::vector<UserFileFinding> ScanUserFoldersForCheats(
+    const std::wstring& checkerExeDir,
+    std::vector<std::string>* outWarnings = nullptr
+);
 
 // 2b. Полная проверка всех локальных и съёмных дисков (C:\, D:\, E:\, ...)
 struct DriveScanResult {
     std::vector<std::wstring> drivesScanned;
     size_t entriesVisited = 0;
     bool canceled = false;
+    bool truncated = false;
     std::vector<UserFileFinding> findings;
     std::vector<std::string> warnings;
 };

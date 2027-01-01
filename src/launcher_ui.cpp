@@ -2,6 +2,7 @@
 #include "repo_config.hpp"
 #include "resource.h"
 #include "utils.hpp"
+#include "win_raii.hpp"
 
 #include <objidl.h>
 #include <commctrl.h>
@@ -123,6 +124,7 @@ struct LauncherState {
     bool startRequested = false;
     bool closed = false;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+    std::thread updateWorker;
 
     float scale = 1.0f;
     HoverZone hover = HoverZone::None;
@@ -161,6 +163,7 @@ struct SettingsDialogState {
     LauncherSettings temp;
     bool accepted = false;
     bool done = false;
+    UINT dpi = 96;
 
     bool fullScan = true;
     bool secChecked[8] = {};
@@ -236,11 +239,16 @@ void LoadEmbeddedAssets(LauncherState* st) {
                     // Предмасштабируем один раз под реальный DPI, чтобы не делать 1024x1024 bicubic каждый кадр
                     int dstSz = std::max(1, static_cast<int>(std::lround(306.0f * st->scale)));
                     st->garryScaled = new Gdiplus::Bitmap(dstSz, dstSz, PixelFormat32bppPARGB);
-                    Gdiplus::Graphics sg(st->garryScaled);
-                    sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                    sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-                    sg.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                    sg.DrawImage(st->garryImg, Gdiplus::Rect(0, 0, dstSz, dstSz));
+                    if (!st->garryScaled || st->garryScaled->GetLastStatus() != Gdiplus::Ok) {
+                        delete st->garryScaled;
+                        st->garryScaled = nullptr;
+                    } else {
+                        Gdiplus::Graphics sg(st->garryScaled);
+                        sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                        sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                        sg.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                        sg.DrawImage(st->garryImg, Gdiplus::Rect(0, 0, dstSz, dstSz));
+                    }
                 }
             }
         }
@@ -299,10 +307,11 @@ void CleanupLauncherAssets(LauncherState* st) {
 
 void EnsureAnimTimer(LauncherState* st) {
     if (!st->timerRunning && st->hwnd) {
-        timeBeginPeriod(1);
-        st->lastTick = std::chrono::steady_clock::now();
-        SetTimer(st->hwnd, kAnimTimerId, kAnimTickMs, nullptr);
-        st->timerRunning = true;
+        if (SetTimer(st->hwnd, kAnimTimerId, kAnimTickMs, nullptr) != 0) {
+            timeBeginPeriod(1);
+            st->lastTick = std::chrono::steady_clock::now();
+            st->timerRunning = true;
+        }
     }
 }
 
@@ -768,7 +777,15 @@ void DrawRoundRectGdi(HDC hdc, RECT rc, COLORREF fill, COLORREF border, int radi
     DeleteObject(pen);
 }
 
-LRESULT CALLBACK SetBtnHoverProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR refData) {
+int SScale(const SettingsDialogState* ds, int px) {
+    return MulDiv(px, static_cast<int>(ds ? ds->dpi : 96), 96);
+}
+
+float SFScale(const SettingsDialogState* ds) {
+    return static_cast<float>(ds ? ds->dpi : 96) / 96.0f;
+}
+
+LRESULT CALLBACK SetBtnHoverProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR refData) {
     auto* ds = reinterpret_cast<SettingsDialogState*>(refData);
     if (msg == WM_MOUSEMOVE) {
         if (ds && !ds->btnHover[hwnd]) {
@@ -782,6 +799,8 @@ LRESULT CALLBACK SetBtnHoverProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             ds->btnHover[hwnd] = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, SetBtnHoverProc, uIdSubclass);
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
@@ -805,6 +824,7 @@ void DrawSettingsOwnerItem(SettingsDialogState* ds, const DRAWITEMSTRUCT* dis) {
     GetWindowTextW(ctrl, text, static_cast<int>(std::size(text)));
     SetBkMode(hdc, TRANSPARENT);
 
+    const float fs = SFScale(ds);
     // 1. Кнопки «Сохранить» / «Отмена» (сглаженный GDI+ контур)
     if (id == ID_SET_OK || id == ID_SET_CANCEL) {
         FillRect(hdc, &rc, ds->brBg);
@@ -816,7 +836,7 @@ void DrawSettingsOwnerItem(SettingsDialogState* ds, const DRAWITEMSTRUCT* dis) {
         float y = static_cast<float>(rc.top) + 0.5f;
         float rw = static_cast<float>(rc.right - rc.left) - 1.5f;
         float rh = static_cast<float>(rc.bottom - rc.top) - 1.5f;
-        float d = 10.0f;
+        float d = 10.0f * fs;
         Gdiplus::GraphicsPath p;
         p.AddArc(x, y, d, d, 180.0f, 90.0f);
         p.AddArc(x + rw - d, y, d, d, 270.0f, 90.0f);
@@ -854,21 +874,22 @@ void DrawSettingsOwnerItem(SettingsDialogState* ds, const DRAWITEMSTRUCT* dis) {
         }
 
         float cy = static_cast<float>(rc.top + rc.bottom) * 0.5f;
-        float cx = static_cast<float>(rc.left) + 15.0f;
-        float r = 7.0f;
+        float cx = static_cast<float>(rc.left) + 15.0f * fs;
+        float r = 7.0f * fs;
         Gdiplus::SolidBrush ob(checked ? Gdiplus::Color(255, 36, 36, 36) : Gdiplus::Color(255, 26, 26, 26));
-        Gdiplus::Pen op(checked ? Gdiplus::Color(255, 240, 240, 240) : Gdiplus::Color(255, 160, 160, 160), checked ? 1.8f : 1.2f);
+        Gdiplus::Pen op(checked ? Gdiplus::Color(255, 240, 240, 240) : Gdiplus::Color(255, 160, 160, 160), (checked ? 1.8f : 1.2f) * fs);
         g.FillEllipse(&ob, cx - r, cy - r, r * 2.0f, r * 2.0f);
         g.DrawEllipse(&op, cx - r, cy - r, r * 2.0f, r * 2.0f);
 
         if (checked) {
+            float dr = 3.6f * fs;
             Gdiplus::SolidBrush db(Gdiplus::Color(255, 240, 240, 240));
-            g.FillEllipse(&db, cx - 3.6f, cy - 3.6f, 7.2f, 7.2f);
+            g.FillEllipse(&db, cx - dr, cy - dr, dr * 2.0f, dr * 2.0f);
         }
 
         SelectObject(hdc, ds->fontBold);
         SetTextColor(hdc, kSetWhite);
-        RECT rt = { rc.left + 32, rc.top, rc.right - 6, rc.bottom };
+        RECT rt = { rc.left + SScale(ds, 32), rc.top, rc.right - SScale(ds, 6), rc.bottom };
         DrawTextW(hdc, text, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         return;
     }
@@ -889,14 +910,15 @@ void DrawSettingsOwnerItem(SettingsDialogState* ds, const DRAWITEMSTRUCT* dis) {
                         static_cast<INT>(rc.right - rc.left), static_cast<INT>(rc.bottom - rc.top));
     }
 
-    float bx = static_cast<float>(rc.left) + 6.5f;
-    float by = static_cast<float>(rc.top + rc.bottom) * 0.5f - 7.5f;
-    float bs = 15.0f;
+    float bx = static_cast<float>(rc.left) + 6.5f * fs;
+    float bs = 15.0f * fs;
+    float by = static_cast<float>(rc.top + rc.bottom) * 0.5f - bs * 0.5f;
+    float cr = 5.0f * fs;
     Gdiplus::GraphicsPath bp;
-    bp.AddArc(bx, by, 5.0f, 5.0f, 180.0f, 90.0f);
-    bp.AddArc(bx + bs - 5.0f, by, 5.0f, 5.0f, 270.0f, 90.0f);
-    bp.AddArc(bx + bs - 5.0f, by + bs - 5.0f, 5.0f, 5.0f, 0.0f, 90.0f);
-    bp.AddArc(bx, by + bs - 5.0f, 5.0f, 5.0f, 90.0f, 90.0f);
+    bp.AddArc(bx, by, cr, cr, 180.0f, 90.0f);
+    bp.AddArc(bx + bs - cr, by, cr, cr, 270.0f, 90.0f);
+    bp.AddArc(bx + bs - cr, by + bs - cr, cr, cr, 0.0f, 90.0f);
+    bp.AddArc(bx, by + bs - cr, cr, cr, 90.0f, 90.0f);
     bp.CloseFigure();
 
     Gdiplus::Color fCol = checked
@@ -904,25 +926,25 @@ void DrawSettingsOwnerItem(SettingsDialogState* ds, const DRAWITEMSTRUCT* dis) {
         : Gdiplus::Color(255, 26, 26, 26);
     Gdiplus::Color bCol = checked ? fCol : (dimmed ? Gdiplus::Color(255, 108, 108, 108) : Gdiplus::Color(255, 164, 164, 164));
     Gdiplus::SolidBrush fb(fCol);
-    Gdiplus::Pen borderP(bCol, 1.2f);
+    Gdiplus::Pen borderP(bCol, 1.2f * fs);
     g.FillPath(&fb, &bp);
     g.DrawPath(&borderP, &bp);
 
     if (checked) {
-        Gdiplus::Pen cp(Gdiplus::Color(255, 24, 24, 24), 1.9f);
+        Gdiplus::Pen cp(Gdiplus::Color(255, 24, 24, 24), 1.9f * fs);
         cp.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
         cp.SetLineJoin(Gdiplus::LineJoinRound);
         Gdiplus::PointF pts[3] = {
-            { bx + 3.4f, by + 7.8f },
-            { bx + 6.4f, by + 10.9f },
-            { bx + 11.8f, by + 4.4f }
+            { bx + 3.4f * fs, by + 7.8f * fs },
+            { bx + 6.4f * fs, by + 10.9f * fs },
+            { bx + 11.8f * fs, by + 4.4f * fs }
         };
         g.DrawLines(&cp, pts, 3);
     }
 
     SelectObject(hdc, ds->fontUi);
     SetTextColor(hdc, dimmed ? kSetMuted : kSetWhite);
-    RECT rt = { rc.left + 32, rc.top, rc.right - 6, rc.bottom };
+    RECT rt = { rc.left + SScale(ds, 32), rc.top, rc.right - SScale(ds, 6), rc.bottom };
     DrawTextW(hdc, text, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
@@ -933,18 +955,19 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
             ds = static_cast<SettingsDialogState*>(cs->lpCreateParams);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ds));
+            ds->dpi = static_cast<UINT>(std::max(96L, std::lround(QueryDpiScale(hwnd) * 96.0f)));
 
             HINSTANCE hInst = cs->hInstance;
             ds->brBg = CreateSolidBrush(kSetBg);
             ds->brCard = CreateSolidBrush(kSetCard);
             ds->brInput = CreateSolidBrush(kSetInput);
-            ds->fontTitle = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            ds->fontTitle = CreateFontW(-SScale(ds, 18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-            ds->fontBold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            ds->fontBold = CreateFontW(-SScale(ds, 13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-            ds->fontUi = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            ds->fontUi = CreateFontW(-SScale(ds, 13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-            ds->fontSmall = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            ds->fontSmall = CreateFontW(-SScale(ds, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
             ds->fullScan = ds->temp.fullScan;
@@ -953,9 +976,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
 
             ds->btnFull = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_FULL,
-                                       L"Полная проверка (по умолчанию — все разделы)", 28, 60, 424, 28);
+                                       L"Полная проверка (по умолчанию — все разделы)",
+                                       SScale(ds, 28), SScale(ds, 60), SScale(ds, 424), SScale(ds, 28));
             ds->btnPartial = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_PARTIAL,
-                                          L"Выборочная проверка (укажите разделы):", 28, 90, 424, 28);
+                                          L"Выборочная проверка (укажите разделы):",
+                                          SScale(ds, 28), SScale(ds, 90), SScale(ds, 424), SScale(ds, 28));
 
             const wchar_t* secLabels[8] = {
                 L"DLL и память (manual map, потоки, хуки, оверлеи)",
@@ -969,17 +994,22 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             };
             for (int i = 0; i < 8; ++i) {
                 ds->btnSecs[i] = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_CHK_BASE + i,
-                                              secLabels[i], 42, 122 + i * 24, 410, 22);
+                                              secLabels[i],
+                                              SScale(ds, 42), SScale(ds, 122 + i * 24), SScale(ds, 410), SScale(ds, 22));
             }
 
             ds->editCode = CreateWindowExW(0, L"EDIT", ds->temp.sessionCode.c_str(),
                                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                           28, 362, 424, 20, hwnd, reinterpret_cast<HMENU>(ID_SET_CODE), hInst, nullptr);
+                                           SScale(ds, 28), SScale(ds, 362), SScale(ds, 424), SScale(ds, 20),
+                                           hwnd, reinterpret_cast<HMENU>(ID_SET_CODE), hInst, nullptr);
             SendMessageW(ds->editCode, WM_SETFONT, reinterpret_cast<WPARAM>(ds->fontUi), TRUE);
+            SendMessageW(ds->editCode, EM_SETLIMITTEXT, 48, 0);
             SendMessageW(ds->editCode, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Например: A7K9-2B"));
 
-            ds->btnOk = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_OK, L"Сохранить", 256, 424, 102, 32);
-            ds->btnCancel = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_CANCEL, L"Отмена", 366, 424, 96, 32);
+            ds->btnOk = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_OK, L"Сохранить",
+                                     SScale(ds, 256), SScale(ds, 424), SScale(ds, 102), SScale(ds, 32));
+            ds->btnCancel = MakeOwnerBtn(ds, hwnd, hInst, ID_SET_CANCEL, L"Отмена",
+                                         SScale(ds, 366), SScale(ds, 424), SScale(ds, 96), SScale(ds, 32));
             return 0;
         }
         case WM_ERASEBKGND:
@@ -993,25 +1023,25 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 FillRect(hdc, &rc, ds->brBg);
                 SetBkMode(hdc, TRANSPARENT);
 
-                RECT rTitle = { 20, 14, 460, 44 };
+                RECT rTitle = { SScale(ds, 20), SScale(ds, 14), SScale(ds, 460), SScale(ds, 44) };
                 SelectObject(hdc, ds->fontTitle);
                 SetTextColor(hdc, kSetWhite);
                 DrawTextW(hdc, L"Настройки проверки gcheck", -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 // Карточка режимов и разделов
-                RECT rCard = { 18, 50, 462, 326 };
-                DrawRoundRectGdi(hdc, rCard, kSetCard, kSetBorder, 10);
+                RECT rCard = { SScale(ds, 18), SScale(ds, 50), SScale(ds, 462), SScale(ds, 326) };
+                DrawRoundRectGdi(hdc, rCard, kSetCard, kSetBorder, SScale(ds, 10));
 
                 // Подписи полей (строго белые)
                 SelectObject(hdc, ds->fontSmall);
                 SetTextColor(hdc, kSetLight);
-                RECT rCodeLbl = { 20, 338, 460, 356 };
+                RECT rCodeLbl = { SScale(ds, 20), SScale(ds, 338), SScale(ds, 460), SScale(ds, 356) };
                 DrawTextW(hdc, L"Код сессии (nonce, для привязки SHA-256 отчёта):", -1, &rCodeLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                RECT rCodeBox = { 20, 357, 462, 387 };
-                DrawRoundRectGdi(hdc, rCodeBox, kSetInput, kSetBorder, 6);
+                RECT rCodeBox = { SScale(ds, 20), SScale(ds, 357), SScale(ds, 462), SScale(ds, 387) };
+                DrawRoundRectGdi(hdc, rCodeBox, kSetInput, kSetBorder, SScale(ds, 6));
 
                 SetTextColor(hdc, kSetMuted);
-                RECT rLockNote = { 20, 394, 462, 412 };
+                RECT rLockNote = { SScale(ds, 20), SScale(ds, 394), SScale(ds, 462), SScale(ds, 412) };
                 DrawTextW(hdc, L"Базы DLL и кнопка «ИНФОРМАЦИЯ» зафиксированы (GitHub).", -1, &rLockNote, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
             EndPaint(hwnd, &ps);
@@ -1129,7 +1159,10 @@ void OpenSettingsModal(HWND owner, HINSTANCE hInst, LauncherSettings& ioSettings
 
     RECT pr = {};
     GetWindowRect(owner, &pr);
-    int w = 496, h = 510;
+    float ownerScale = QueryDpiScale(owner);
+    UINT ownerDpi = static_cast<UINT>(std::max(96L, std::lround(ownerScale * 96.0f)));
+    int w = MulDiv(496, static_cast<int>(ownerDpi), 96);
+    int h = MulDiv(510, static_cast<int>(ownerDpi), 96);
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
 
@@ -1139,10 +1172,10 @@ void OpenSettingsModal(HWND owner, HINSTANCE hInst, LauncherSettings& ioSettings
     if (!dlg) return;
 
     // Тёмный заголовок окна Windows 10/11
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    ScopedLibrary dwm(LoadSystemDll(L"dwmapi.dll"));
     if (dwm) {
         using Fn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        auto fn = reinterpret_cast<Fn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        auto fn = reinterpret_cast<Fn>(GetProcAddress(dwm.Get(), "DwmSetWindowAttribute"));
         if (fn) {
             BOOL dark = TRUE;
             if (FAILED(fn(dlg, 20, &dark, sizeof(dark)))) fn(dlg, 19, &dark, sizeof(dark));
@@ -1151,16 +1184,20 @@ void OpenSettingsModal(HWND owner, HINSTANCE hInst, LauncherSettings& ioSettings
             fn(dlg, 35, &cap, sizeof(cap));
             fn(dlg, 36, &txt, sizeof(txt));
         }
-        FreeLibrary(dwm);
     }
 
     EnableWindow(owner, FALSE);
     MSG msg = {};
-    while (!ds.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    BOOL gm = 0;
+    while (!ds.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    if (gm == 0) {
+        if (IsWindow(dlg)) DestroyWindow(dlg);
+        PostQuitMessage(static_cast<int>(msg.wParam));
     }
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
@@ -1200,27 +1237,33 @@ LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             // Асинхронная проверка новой версии на GitHub (не блокирует анимацию и запуск)
             auto alive = st->alive;
-            std::thread([hwnd, alive]() {
-                auto upd = std::make_unique<UpdateCheckResult>(CheckForGithubUpdate());
-                if (!alive->load()) return;
-                if (PostMessageW(hwnd, WM_APP_UPDATE_INFO, 0, reinterpret_cast<LPARAM>(upd.get()))) {
-                    upd.release();
+            st->updateWorker = std::thread([hwnd, alive]() {
+                try {
+                    auto upd = std::make_unique<UpdateCheckResult>(CheckForGithubUpdate());
+                    if (!alive->load()) return;
+                    if (PostMessageW(hwnd, WM_APP_UPDATE_INFO, 0, reinterpret_cast<LPARAM>(upd.get()))) {
+                        upd.release();
+                    }
+                } catch (...) {
                 }
-            }).detach();
+            });
             return 0;
         }
         case WM_APP_UPDATE_INFO: {
             std::unique_ptr<UpdateCheckResult> upd(reinterpret_cast<UpdateCheckResult*>(lParam));
-            if (st && st->alive->load() && upd && upd->checked && upd->updateAvailable) {
+            if (st && st->alive->load() && upd && upd->checked && upd->updateAvailable &&
+                IsAllowedGithubReleaseUrl(upd->releaseUrl)) {
                 std::wstring msgText =
                     L"Вышла новая версия gcheck!\n\n"
-                    L"Ваша версия: v" + Utf8ToWide(upd->localVersion) + L"\n"
-                    L"На GitHub: v" + Utf8ToWide(upd->remoteVersion) + L"\n\n"
+                    L"Ваша версия: v" + Utf8ToWide(SanitizeSingleLine(upd->localVersion)) + L"\n"
+                    L"На GitHub: v" + Utf8ToWide(SanitizeSingleLine(upd->remoteVersion)) + L"\n\n"
                     L"Открыть страницу релизов для скачивания?";
                 if (MessageBoxW(hwnd, msgText.c_str(), L"gcheck — Доступно обновление", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
-                    if (!upd->releaseUrl.empty()) {
-                        std::wstring urlW = Utf8ToWide(upd->releaseUrl);
-                        ShellExecuteW(hwnd, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    std::wstring urlW = Utf8ToWide(upd->releaseUrl);
+                    HINSTANCE rc = ShellExecuteW(hwnd, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+                        MessageBoxW(hwnd, L"Не удалось открыть браузер со страницей релизов.",
+                                    L"gcheck — Обновление", MB_ICONWARNING | MB_OK);
                     }
                 }
             }
@@ -1352,8 +1395,16 @@ void OpenProjectInfoReadme(HWND owner, const std::wstring& exeDir) {
     const std::wstring effectiveRepo(kGithubRepoUrl);
     if (!effectiveRepo.empty()) {
         std::wstring url = BuildGithubReadmeUrl(effectiveRepo, kGithubGitBranch);
-        if (!url.empty()) {
-            ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        std::wstring ghOwner, ghRepo;
+        bool valid = !url.empty() &&
+                     ParseGithubOwnerRepo(effectiveRepo, ghOwner, ghRepo) &&
+                     IsSafeExternalHttpsUrl(WideToUtf8(url), L"github.com", L"/" + ghOwner + L"/" + ghRepo + L"/blob/");
+        if (valid) {
+            HINSTANCE rc = ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+                MessageBoxW(owner, L"Не удалось открыть README.md в браузере.",
+                            L"gcheck — Информация", MB_ICONWARNING | MB_OK);
+            }
             return;
         }
         MessageBoxW(
@@ -1365,14 +1416,14 @@ void OpenProjectInfoReadme(HWND owner, const std::wstring& exeDir) {
         return;
     }
 
-    const std::wstring candidates[] = {
-        exeDir + L"\\README.md",
-        exeDir + L"\\..\\README.md",
-        exeDir + L"\\..\\..\\README.md"
-    };
-    for (const auto& p : candidates) {
-        if (FileExists(p)) {
-            ShellExecuteW(owner, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (!exeDir.empty()) {
+        std::wstring localReadme = exeDir + L"\\README.md";
+        if (FileExists(localReadme) && !HasReparsePoint(localReadme)) {
+            HINSTANCE rc = ShellExecuteW(owner, L"open", localReadme.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+                MessageBoxW(owner, L"Не удалось открыть локальный README.md.",
+                            L"gcheck — Информация", MB_ICONWARNING | MB_OK);
+            }
             return;
         }
     }
@@ -1391,7 +1442,9 @@ bool ShowFigmaLauncher(HINSTANCE hInstance, const std::wstring& exeDir, Launcher
     ULONG_PTR gdipToken = 0;
     Gdiplus::GdiplusStartupInput gdipIn;
     if (Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr) != Gdiplus::Ok) {
-        return true;
+        MessageBoxW(nullptr, L"Не удалось инициализировать GDI+ для стартового окна.",
+                    L"gcheck", MB_ICONERROR | MB_OK);
+        return false;
     }
 
     static bool registered = false;
@@ -1421,13 +1474,28 @@ bool ShowFigmaLauncher(HINSTANCE hInstance, const std::wstring& exeDir, Launcher
     );
     if (!hwnd) {
         Gdiplus::GdiplusShutdown(gdipToken);
-        return true;
+        MessageBoxW(nullptr, L"Не удалось создать стартовое окно gcheck.",
+                    L"gcheck", MB_ICONERROR | MB_OK);
+        return false;
     }
 
     MSG msg = {};
-    while (!st.startRequested && !st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    BOOL gm = 0;
+    while (!st.startRequested && !st.closed && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (st.alive) st.alive->store(false);
+    if (gm == 0) {
+        if (IsWindow(hwnd)) DestroyWindow(hwnd);
+        PostQuitMessage(static_cast<int>(msg.wParam));
+    }
+    if (st.updateWorker.joinable()) {
+        st.updateWorker.join();
+    }
+    MSG drain = {};
+    while (PeekMessageW(&drain, nullptr, WM_APP_UPDATE_INFO, WM_APP_UPDATE_INFO, PM_REMOVE)) {
+        std::unique_ptr<UpdateCheckResult> leaked(reinterpret_cast<UpdateCheckResult*>(drain.lParam));
     }
 
     Gdiplus::GdiplusShutdown(gdipToken);

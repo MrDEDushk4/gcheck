@@ -68,9 +68,11 @@ struct MemoryPeFinding {
 
 struct MemoryScanResult {
     bool performed = false;
+    bool truncated = false;
     std::string error;
     size_t totalPrivateExecRegions = 0;
     std::vector<MemoryPeFinding> peHeaders;
+    std::vector<std::string> warnings;
 };
 
 // Поиск запущенных процессов Garry's Mod (gmod.exe и hl2.exe из папки GarrysMod)
@@ -86,25 +88,28 @@ std::vector<ModuleFinding> ScanProcessModules(
     std::string& outError
 );
 
-// Проверка папок на диске (garrysmod/lua/bin, bin, bin/win64)
+// Проверка папок на диске (garrysmod/lua/bin, bin, bin/win64, garrysmod/bin, garrysmod/bin/win64)
 std::vector<DiskFinding> ScanGameDirectories(
     const std::wstring& gameRoot,
     const Whitelist& whitelist,
     const BranchBaseline& baseline,
-    const GmodBranchInfo& branchInfo
+    const GmodBranchInfo& branchInfo,
+    std::vector<std::string>* outWarnings = nullptr
 );
 
 // Сбор эталонных хэшей из bin\ и bin\win64\ (без garrysmod\lua\bin!)
 std::vector<BaselineEntry> CollectBaselineEntries(
     const std::wstring& gameRoot,
-    size_t& outLuaBinCount
+    size_t& outLuaBinCount,
+    std::vector<std::string>* outWarnings = nullptr,
+    size_t* outFailedCount = nullptr
 );
 
-// Эвристический поиск скрытых PE-образов в приватной исполняемой памяти (признак manual map)
+// Эвристический поиск скрытых PE-образов в приватной и отображаемой исполняемой памяти (признак manual map)
 MemoryScanResult ScanPrivateExecutableMemory(uint32_t pid);
 
-// Проверка, является ли имя файла известной штатной неподписанной DLL из Garry's Mod (все ветки)
-bool IsKnownVanillaUnsignedGmodDll(const std::wstring& relPathLower);
+// Проверка, является ли имя файла известной штатной неподписанной DLL из Garry's Mod (с учётом ветки)
+bool IsKnownVanillaUnsignedGmodDll(const std::wstring& relPathLower, const std::string& branch = "");
 
 std::string RiskLevelToString(RiskLevel level);
 std::string LocationCategoryToString(LocationCategory cat);

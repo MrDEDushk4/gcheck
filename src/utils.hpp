@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,11 +25,36 @@ std::wstring Utf8ToWide(const std::string& str);
 std::wstring ToLower(std::wstring s);
 std::string ToLowerAscii(std::string s);
 
-// Нормализация пути (убирает \\?\, заменяет / на \, убирает завершающий \)
+// Инициализация защиты порядка загрузки DLL (SetDllDirectoryW(L"") + LOAD_LIBRARY_SEARCH_SYSTEM32)
+void HardenDllSearchOrder();
+
+// Нормализация пути (убирает \\?\, обрабатывает \\?\UNC\, убирает . / .. и дублирующиеся \)
 std::wstring NormalizePath(const std::wstring& path);
+
+// Канонизация пути на диске (с попыткой разрешения ссылок/short-names через GetFinalPathNameByHandleW)
+std::wstring CanonicalizePath(const std::wstring& path);
+
+// Проверка, является ли путь или любой из существующих компонентов reparse point (симлинк / junction)
+bool HasReparsePoint(const std::wstring& path);
 
 // Вычисление относительного пути внутри папки игры (например: bin\win64\SDL2.dll)
 std::wstring MakeRelativePath(const std::wstring& gameRoot, const std::wstring& fullPath);
+
+// Безопасная очистка недоверенных строк для консоли/отчётов (удаляет управляющие и bidi-символы, \x1b, \r, \n)
+std::string SanitizeSingleLine(const std::string& s);
+std::wstring SanitizeSingleLineW(const std::wstring& s);
+std::string StripBidiAndControl(const std::string& s);
+std::string TruncateUtf8Safe(const std::string& s, size_t maxBytes);
+std::string RedactSensitiveText(const std::string& s);
+
+// Безопасная запись файла (отказ для reparse points и не-дисковых устройств, атомарная замена, проверка записи)
+bool WriteFileSafe(const std::wstring& filePath, const void* data, size_t size, bool allowOverwrite, std::string& outError);
+
+// Проверка внешнего HTTPS-URL (опционально с обязательным хостом и префиксом пути)
+bool IsSafeExternalHttpsUrl(const std::string& url, const std::wstring& requiredHost = L"", const std::wstring& requiredPathPrefix = L"");
+
+// Проверка допустимости относительного пути в baseline (без .., drive letter, ADS, управляющих символов)
+bool IsValidBaselineRelPath(const std::wstring& relPath);
 
 // Проверка префикса без учёта регистра
 bool StartsWithInsensitive(const std::wstring& value, const std::wstring& prefix);
@@ -37,7 +63,7 @@ bool StartsWithInsensitive(const std::wstring& value, const std::wstring& prefix
 bool ContainsInsensitive(const std::wstring& value, const std::wstring& needle);
 
 // SHA-256 хэш файла (через Windows CNG / bcrypt). Возвращает hex в нижнем регистре или пустую строку при ошибке.
-std::string ComputeFileSha256(const std::wstring& filePath);
+std::string ComputeFileSha256(const std::wstring& filePath, std::string* outError = nullptr);
 
 // Проверка существования файла или папки
 bool FileExists(const std::wstring& path);
@@ -50,8 +76,9 @@ std::wstring GetExecutableDirectory();
 void PrintColored(Color color, const std::string& text);
 void EnableConsoleColors();
 
-// Попытка определить путь к Steam из реестра Windows
+// Попытка определить путь к Steam из реестра Windows (HKLM / HKCU)
 std::wstring DetectSteamPath();
+std::vector<std::wstring> DetectAllSteamPaths();
 
 // Попытка найти папку Garry's Mod через Steam libraryfolders.vdf
 std::wstring DetectGmodInstallPath(const std::wstring& steamPath);
@@ -69,12 +96,24 @@ struct GmodBranchInfo {
 GmodBranchInfo DetectGmodBranch(const std::wstring& gameRoot);
 std::string FormatBranchLabel(const GmodBranchInfo& info);
 
-// Загрузка белого списка (SHA-256 хэши или полные пути; # — комментарии)
+// Загрузка белого списка (SHA-256, <sha256>|<path>, или устаревшие записи только по пути; # — комментарии)
+struct WhitelistPair {
+    std::string sha256;
+    std::wstring path;
+};
+
 struct Whitelist {
     std::vector<std::string> sha256Hashes;
+    std::vector<WhitelistPair> hashPathPairs;
     std::vector<std::wstring> paths;
+    std::wstring sourcePath;
+    std::string fileSha256;
+    std::vector<std::string> warnings;
 
-    bool IsWhitelisted(const std::wstring& normalizedPath, const std::string& sha256Lower) const;
+    bool IsEmpty() const {
+        return sha256Hashes.empty() && hashPathPairs.empty() && paths.empty();
+    }
+    bool IsWhitelisted(const std::wstring& normalizedPath, const std::string& sha256Lower, bool* outByPathOnly = nullptr) const;
 };
 
 Whitelist LoadWhitelist(const std::wstring& filePath, bool& loaded);
@@ -98,6 +137,9 @@ struct BranchBaseline {
     std::wstring sourcePath;
     std::string branch;
     std::string buildId;
+    std::string patchVersion;
+    std::string sha256;
+    std::vector<std::string> warnings;
     std::unordered_map<std::wstring, std::string> relPathToHash;
 
     BaselineMatch Check(const std::wstring& relPath, const std::string& sha256Lower) const;
@@ -109,6 +151,12 @@ BranchBaseline FetchBranchBaselineFromGithub(
     const std::wstring& repoUrl,
     const std::wstring& gitBranch,
     const std::string& gmodBranch,
+    std::string& outError
+);
+// Проверка ECDSA P-256 подписи (128 hex-символов, IEEE P1363 raw r||s) над сырыми байтами baseline
+bool VerifyBaselineSignature(
+    const std::string& rawBaselineBytes,
+    const std::string& sigHex,
     std::string& outError
 );
 BranchBaseline LoadBestBranchBaseline(
@@ -174,6 +222,9 @@ std::wstring ConvertNtDevicePathToDosPath(const std::wstring& ntPath);
 std::string GetTimestamp();
 
 // Конвертация Windows FILETIME (UTC) в локальную строку ГГГГ-ММ-ДД ЧЧ:ММ:СС
+std::string FormatFileTimeLocal(uint64_t fileTimeTicks);
+
+// Конвертация Windows FILETIME (UTC) в реальную UTC-строку ГГГГ-ММ-ДД ЧЧ:ММ:СС
 std::string FormatFileTimeUtc(uint64_t fileTimeTicks);
 
 // Конвертация Unix time (секунды) в локальную строку ГГГГ-ММ-ДД ЧЧ:ММ:СС

@@ -1,0 +1,130 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TARGET_REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fetchRef = if ($env:EVENT_NAME -eq 'pull_request') { "refs/pull/$env:PR_NUMBER/head" } else { $env:TARGET_REF }
+          git init --object-format=sha256 .
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          git remote add origin "https://github.com/$env:REPO.git"
+          if ($LASTEXITCODE -ne 0) { throw "git remote add failed" }
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64" fetch --no-tags --depth=1 origin "$fetchRef"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed for $fetchRef" }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (Release x64)
+        run: cmake -S . -B build -A x64
+
+      - name: Build CLI and GUI targets
+        run: cmake --build build --config Release
+
+      - name: Validate watch_branches.ps1 and sign_baselines.ps1 syntax
+        shell: pwsh
+        run: |
+          foreach ($f in @("watch_branches.ps1", "tools/sign_baselines.ps1")) {
+            $t = $null; $e = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $f).Path, [ref]$t, [ref]$e) | Out-Null
+            if ($e.Count -gt 0) {
+              throw "Parse errors in ${f}: $($e -join '; ')"
+            }
+            Write-Host "[OK] $f syntax clean"
+          }
+
+      - name: Verify baseline signatures (if enabled)
+        shell: powershell
+        run: .\tools\sign_baselines.ps1 -Verify -BaselinesDir .\baselines -PublicKeyHeader .\src\baseline_pubkey.hpp
+
+      - name: Check docs/r.html inline JS syntax
+        shell: pwsh
+        run: |
+          $html = Get-Content -LiteralPath "docs/r.html" -Raw -Encoding UTF8
+          if ($html -notmatch '(?s)<script>(.*?)</script>') { throw "No inline script found in docs/r.html" }
+          $tmp = Join-Path $env:RUNNER_TEMP "r_check.js"
+          [System.IO.File]::WriteAllText($tmp, $Matches[1], [System.Text.UTF8Encoding]::new($false))
+          node --check $tmp
+          if ($LASTEXITCODE -ne 0) { throw "JS syntax error in docs/r.html" }
+          Write-Host "[OK] docs/r.html JS syntax clean"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @(
+            "build/Release/gmod_dll_checker_gui.exe",
+            "build/Release/gmod_dll_checker.exe"
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          [System.IO.File]::WriteAllLines("build/Release/SHA256SUMS.txt", $lines, [System.Text.UTF8Encoding]::new($false))
+          Get-Content "build/Release/SHA256SUMS.txt"
+
+      - name: Upload Release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcheck-windows-x64
+          path: |
+            build/Release/gmod_dll_checker_gui.exe
+            build/Release/gmod_dll_checker.exe
+            build/Release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-verify
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: gcheck-windows-x64
+          path: dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/gmod_dll_checker_gui.exe
+            dist/gmod_dll_checker.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/gmod_dll_checker_gui.exe
+            dist/gmod_dll_checker.exe
+            dist/SHA256SUMS.txt

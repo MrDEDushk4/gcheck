@@ -16,6 +16,8 @@ struct SignatureInfo {
     SignatureStatus status = SignatureStatus::Unsigned;
     std::wstring signerName;
     long trustError = 0;
+    bool revocationChecked = false;
+    bool isSha256Catalog = false;
 
     bool IsValid() const {
         return status == SignatureStatus::ValidEmbedded || status == SignatureStatus::ValidCatalog;
@@ -23,7 +25,10 @@ struct SignatureInfo {
 };
 
 // Проверяет цифровую подпись файла (встроенную Authenticode и через каталог Windows)
-SignatureInfo VerifyFileSignature(const std::wstring& filePath);
+SignatureInfo VerifyFileSignature(const std::wstring& filePath, bool allowOnlineRevocation = false);
+
+// Проверка, соответствует ли издатель ожидаемому имени (точное/границы слов без слепого substring)
+bool IsSignerMatchingPublisher(const std::wstring& signerName, const std::wstring& publisherLower);
 
 // Читаемое описание статуса подписи (на русском)
 std::string SignatureStatusToString(const SignatureInfo& info);

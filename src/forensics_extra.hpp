@@ -22,6 +22,9 @@ struct ExtraForensicsResult {
 
 ExtraForensicsResult ScanExtendedForensics(bool includeUsn = true);
 
+// Прямое сравнение UTC FILETIME с текущим временем (без строковых преобразований и сдвигов DST)
+bool IsFileTimeWithinMinutes(uint64_t fileTimeTicks, int minutes);
+
 // Проверка, попадает ли строка формата "ГГГГ-ММ-ДД ЧЧ:ММ:СС" в последние N минут (локальное время)
 bool IsLocalTimestampWithinMinutes(const std::string& timestamp, int minutes);
 
