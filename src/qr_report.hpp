@@ -39,13 +39,17 @@ struct QrReportInput {
     size_t countWarn = 0;
     size_t countInfo = 0;
     size_t countOk = 0;
-    bool compactMode = true; // true = мало квадратиков для демки Discord (<= v16M); false = макс. строк (<= v30L)
+    bool compactMode = true; // прямой режим: true = мало квадратов (<= v16M); false = макс. строк (<= v30L)
     std::vector<QrReportRow> rows; // предварительно отсортированы HIGH -> WARN -> INFO
 };
 
 struct QrReportBundle {
     bool ok = false;
-    std::string url;
+    std::string url;          // активный URL, закодированный в QR (короткий кликер или прямой)
+    std::string fullUrl;      // полный несрезанный URL GitHub Pages (для кликера / копирования)
+    std::string shortService; // "clck.ru", "tinyurl.com" или пусто (прямой QR)
+    bool isShortened = false;
+    std::string shortenError;
     QrCode qr;
     size_t includedRows = 0;
     size_t totalRows = 0;
@@ -62,7 +66,24 @@ std::string Base64UrlEncode(const std::vector<uint8_t>& data);
 // Кодирование произвольной строки (byte mode) в QR Code (ISO/IEC 18004, Versions 1..40)
 bool EncodeQrCode(const std::string& bytes, QrCode& outQr, bool preferMediumEcc = true);
 
-// Сборка сжатого JSON-отчёта в URL вида <baseViewerUrl>#<base64url(deflate_raw(json))> и QR-матрицы
+// Сборка ПОЛНОГО отчётного URL (все строки, полные пути и полные SHA-256) для сокращения через кликер
+std::string BuildFullReportUrl(
+    const QrReportInput& input,
+    size_t maxUrlLen,
+    size_t& outIncludedRows,
+    size_t& outJsonBytes,
+    size_t& outDeflatedBytes
+);
+
+// Сокращение полной ссылки через HTTPS-кликеры: сначала Яндекс clck.ru (до 3800 байт), иначе/при сбое tinyurl.com (до 15000+ байт)
+bool ShortenUrlViaClickers(
+    const std::string& longUrl,
+    std::string& outShortUrl,
+    std::string& outService,
+    std::string& outError
+);
+
+// Сборка прямого QR-отчёта (резервный / офлайн режим без кликера)
 QrReportBundle BuildQrReportBundle(const QrReportInput& input);
 
 } // namespace gmc

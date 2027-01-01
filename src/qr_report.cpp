@@ -1,5 +1,14 @@
 #include "qr_report.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winhttp.h>
+
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -633,7 +642,233 @@ std::string SerializeCompactJson(const QrReportInput& in, size_t maxRows, size_t
     return oss.str();
 }
 
+std::string SerializeFullJson(const QrReportInput& in, size_t maxRows) {
+    std::ostringstream oss;
+    oss << "{\"v\":1"
+        << ",\"t\":\"" << JsonEscape(in.timestamp) << "\""
+        << ",\"b\":\"" << JsonEscape(in.branch) << "\"";
+    if (!in.buildId.empty()) oss << ",\"id\":\"" << JsonEscape(in.buildId) << "\"";
+    if (!in.baselineSource.empty()) oss << ",\"bl\":\"" << JsonEscape(in.baselineSource) << "\"";
+    if (!in.uptime.empty()) oss << ",\"up\":\"" << JsonEscape(in.uptime) << "\"";
+    oss << ",\"a\":" << (in.isAdmin ? 1 : 0);
+    if (!in.nonce.empty()) oss << ",\"n\":\"" << JsonEscape(in.nonce) << "\"";
+    if (!in.selfSha256.empty()) oss << ",\"s\":\"" << JsonEscape(in.selfSha256) << "\"";
+    if (!in.reportSha256.empty()) oss << ",\"c\":\"" << JsonEscape(in.reportSha256) << "\"";
+    oss << ",\"h\":" << in.countHigh
+        << ",\"w\":" << in.countWarn
+        << ",\"i\":" << in.countInfo
+        << ",\"o\":" << in.countOk
+        << ",\"e\":" << in.rows.size()
+        << ",\"r\":[";
+
+    size_t take = std::min(maxRows, in.rows.size());
+    for (size_t i = 0; i < take; ++i) {
+        if (i > 0) oss << ",";
+        const auto& r = in.rows[i];
+        oss << "[" << std::clamp(r.risk, 0, 2)
+            << ",\"" << JsonEscape(r.section) << "\""
+            << ",\"" << JsonEscape(r.itemName) << "\""
+            << ",\"" << JsonEscape(r.reason) << "\""
+            << ",\"" << JsonEscape(r.path) << "\"]";
+    }
+    oss << "]}";
+    return oss.str();
+}
+
+std::string UrlEncodeComponent(const std::string& s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3 / 2 + 16);
+    for (unsigned char c : s) {
+        bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+std::string TrimAsciiCopy(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    return s;
+}
+
+bool HttpPostFormUrlShortener(
+    const wchar_t* host,
+    const wchar_t* path,
+    const std::string& expectedPrefix,
+    const std::string& longUrl,
+    std::string& outShortUrl,
+    std::string& outError
+) {
+    outShortUrl.clear();
+    outError.clear();
+    std::string body = "url=" + UrlEncodeComponent(longUrl);
+
+    HINTERNET hSession = WinHttpOpen(L"gcheck/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        outError = "WinHttpOpen failed";
+        return false;
+    }
+    WinHttpSetTimeouts(hSession, 4000, 4000, 6000, 6000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hRequest = hConnect ? WinHttpOpenRequest(hConnect, L"POST", path, nullptr,
+                                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                       WINHTTP_FLAG_SECURE) : nullptr;
+    const wchar_t* hdr = L"Content-Type: application/x-www-form-urlencoded\r\n";
+    DWORD statusCode = 0;
+    std::string respBody;
+    if (hRequest &&
+        WinHttpSendRequest(hRequest, hdr, static_cast<DWORD>(-1),
+                           const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
+                           static_cast<DWORD>(body.size()), 0) &&
+        WinHttpReceiveResponse(hRequest, nullptr)) {
+        DWORD sz = sizeof(statusCode);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (statusCode == 200) {
+            constexpr size_t kMaxResp = 512;
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && respBody.size() < kMaxResp) {
+                size_t toRead = std::min<size_t>(avail, kMaxResp - respBody.size());
+                std::string chunk(toRead, '\0');
+                DWORD got = 0;
+                if (!WinHttpReadData(hRequest, &chunk[0], static_cast<DWORD>(toRead), &got) || got == 0) break;
+                chunk.resize(got);
+                respBody += chunk;
+            }
+        } else {
+            outError = "HTTP " + std::to_string(statusCode);
+        }
+    } else {
+        outError = "ошибка сети / таймаут";
+    }
+
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    if (statusCode != 200) return false;
+    std::string candidate = TrimAsciiCopy(respBody);
+    if (candidate.rfind(expectedPrefix, 0) != 0 || candidate.size() <= expectedPrefix.size() || candidate.size() > 64) {
+        outError = "неожиданный ответ сервиса";
+        return false;
+    }
+    for (unsigned char c : candidate) {
+        if (c <= 0x20 || c >= 0x7F) {
+            outError = "некорректные символы в ссылке";
+            return false;
+        }
+    }
+    outShortUrl = std::move(candidate);
+    return true;
+}
+
 } // namespace
+
+std::string BuildFullReportUrl(
+    const QrReportInput& input,
+    size_t maxUrlLen,
+    size_t& outIncludedRows,
+    size_t& outJsonBytes,
+    size_t& outDeflatedBytes
+) {
+    outIncludedRows = 0;
+    outJsonBytes = 0;
+    outDeflatedBytes = 0;
+    if (input.baseViewerUrl.empty()) return {};
+
+    auto makeForRows = [&](size_t rowsCount, size_t& jb, size_t& db) -> std::string {
+        std::string json = SerializeFullJson(input, rowsCount);
+        std::vector<uint8_t> raw(json.begin(), json.end());
+        auto defl = DeflateRaw(raw);
+        jb = raw.size();
+        db = defl.size();
+        return input.baseViewerUrl + "#" + Base64UrlEncode(defl);
+    };
+
+    // Сначала пробуем ВЕСЬ отчёт целиком (без какого-либо укорочения строк и путей)
+    size_t jb = 0, db = 0;
+    std::string full = makeForRows(input.rows.size(), jb, db);
+    if (full.size() <= maxUrlLen) {
+        outIncludedRows = input.rows.size();
+        outJsonBytes = jb;
+        outDeflatedBytes = db;
+        return full;
+    }
+
+    // Если отчёт гигантский (> 15 КБ сжатый), отбрасываем только хвост (INFO) бинарным поиском
+    size_t lo = 0, hi = input.rows.size();
+    size_t bestRows = 0;
+    std::string bestUrl;
+    size_t bestJb = 0, bestDb = 0;
+    while (lo <= hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        size_t tjb = 0, tdb = 0;
+        std::string u = makeForRows(mid, tjb, tdb);
+        if (u.size() <= maxUrlLen) {
+            bestRows = mid;
+            bestUrl = std::move(u);
+            bestJb = tjb;
+            bestDb = tdb;
+            lo = mid + 1;
+        } else {
+            if (mid == 0) break;
+            hi = mid - 1;
+        }
+    }
+    if (!bestUrl.empty()) {
+        outIncludedRows = bestRows;
+        outJsonBytes = bestJb;
+        outDeflatedBytes = bestDb;
+        return bestUrl;
+    }
+    return {};
+}
+
+bool ShortenUrlViaClickers(
+    const std::string& longUrl,
+    std::string& outShortUrl,
+    std::string& outService,
+    std::string& outError
+) {
+    outShortUrl.clear();
+    outService.clear();
+    outError.clear();
+    if (longUrl.empty()) {
+        outError = "пустой URL";
+        return false;
+    }
+
+    std::string clckErr;
+    // Яндекс clck.ru надёжно проходит через sba.yandex.ru до ~3800 символов
+    if (longUrl.size() <= 3800) {
+        if (HttpPostFormUrlShortener(L"clck.ru", L"/--", "https://clck.ru/", longUrl, outShortUrl, clckErr)) {
+            outService = "clck.ru";
+            return true;
+        }
+    } else {
+        clckErr = "длина > 3800 байт";
+    }
+
+    // Резерв для больших отчётов (до 15000+ байт) или при сбое clck.ru — tinyurl.com (прямой 308 без промежуточного экрана)
+    std::string tinyErr;
+    if (HttpPostFormUrlShortener(L"tinyurl.com", L"/api-create.php", "https://tinyurl.com/", longUrl, outShortUrl, tinyErr)) {
+        outService = "tinyurl.com";
+        return true;
+    }
+
+    outError = "clck.ru: " + clckErr + "; tinyurl.com: " + tinyErr;
+    return false;
+}
 
 bool EncodeQrCode(const std::string& bytes, QrCode& outQr, bool preferMediumEcc) {
     outQr = QrCode{};

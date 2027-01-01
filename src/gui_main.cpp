@@ -44,6 +44,7 @@ constexpr const wchar_t* kQrZoomClassName = L"GCheckQrZoomWnd";
 constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_ENV_DONE = WM_APP + 2;
 constexpr UINT WM_APP_CHECK_DONE = WM_APP + 3;
+constexpr UINT WM_APP_QR_SHORTENED = WM_APP + 5;
 
 // Строгая монохромная графитовая палитра в стиле Figma gcheck / Process Hacker (без синего неона и SaaS-карточек)
 constexpr COLORREF kColBg        = RGB(43, 43, 43);   // #2B2B2B
@@ -201,7 +202,10 @@ struct AppState {
     HWND btnQrZoom = nullptr;
     HWND btnQrMode = nullptr;
     RECT rcQrDraw = {};
-    bool qrCompactMode = true; // по умолчанию мало квадратов (крупно и чётко для демки Discord)
+    bool qrUseClicker = true;  // true = полная ссылка -> clck.ru / tinyurl.com -> гигантский v2M/v3M QR
+    bool qrShortening = false;
+    std::atomic<uint64_t> qrGenSeq{ 0 };
+    std::shared_ptr<std::atomic<bool>> qrAlive = std::make_shared<std::atomic<bool>>(true);
 
     HWND tabBtns[static_cast<int>(NavTab::Count)] = {};
 
@@ -1312,8 +1316,25 @@ std::string BuildHtmlReportContent(const AppState* app, const std::string& sessi
     return outStr.str();
 }
 
+struct QrShortenResult {
+    uint64_t seq = 0;
+    bool ok = false;
+    std::string shortUrl;
+    std::string service;
+    std::string fullUrl;
+    std::string error;
+    size_t includedRows = 0;
+    size_t totalRows = 0;
+    size_t jsonBytes = 0;
+    size_t deflatedBytes = 0;
+    gmc::QrCode qr;
+};
+
 void RebuildQrReport(AppState* app) {
     if (!app || !app->hasRunAny) return;
+    uint64_t seq = ++app->qrGenSeq;
+    app->qrShortening = false;
+
     std::string sessionCode = TrimAsciiSpaces(gmc::WideToUtf8(GetEditText(app->editCode)));
     std::string checksum;
     BuildHtmlReportContent(app, sessionCode, false, &checksum);
@@ -1333,7 +1354,7 @@ void RebuildQrReport(AppState* app) {
     in.countWarn = app->countWarn;
     in.countInfo = app->countInfo;
     in.countOk = app->countOk;
-    in.compactMode = app->qrCompactMode;
+    in.compactMode = true;
     for (const auto& r : app->allRows) {
         if (r.risk == gmc::RiskLevel::Ok) continue;
         gmc::QrReportRow qr;
@@ -1344,7 +1365,39 @@ void RebuildQrReport(AppState* app) {
         qr.path = gmc::WideToUtf8(r.path);
         in.rows.push_back(std::move(qr));
     }
+
+    // 1. Всегда мгновенно собираем прямой компактный QR (резерв / офлайн-режим)
     app->qrBundle = gmc::BuildQrReportBundle(in);
+
+    // 2. Собираем ПОЛНУЮ несрезанную ссылку (все строки, полные пути, полные SHA-256)
+    size_t fullInc = 0, fullJb = 0, fullDb = 0;
+    std::string fullUrl = gmc::BuildFullReportUrl(in, 15000, fullInc, fullJb, fullDb);
+    app->qrBundle.fullUrl = fullUrl;
+
+    if (app->qrUseClicker && !fullUrl.empty()) {
+        app->qrShortening = true;
+        HWND hwnd = app->hwnd;
+        size_t totalRows = in.rows.size();
+        auto alive = app->qrAlive;
+        std::thread([hwnd, alive, seq, fullUrl, fullInc, totalRows, fullJb, fullDb]() {
+            auto res = std::make_unique<QrShortenResult>();
+            res->seq = seq;
+            res->fullUrl = fullUrl;
+            res->includedRows = fullInc;
+            res->totalRows = totalRows;
+            res->jsonBytes = fullJb;
+            res->deflatedBytes = fullDb;
+            if (gmc::ShortenUrlViaClickers(fullUrl, res->shortUrl, res->service, res->error)) {
+                res->ok = gmc::EncodeQrCode(res->shortUrl, res->qr, true);
+                if (!res->ok) res->error = "ошибка кодирования QR";
+            }
+            if (!alive->load()) return;
+            if (PostMessageW(hwnd, WM_APP_QR_SHORTENED, 0, reinterpret_cast<LPARAM>(res.get()))) {
+                res.release();
+            }
+        }).detach();
+    }
+
     if (app->qrPanel) InvalidateRect(app->qrPanel, nullptr, FALSE);
 }
 
@@ -1689,9 +1742,9 @@ LRESULT CALLBACK QrZoomWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                               w - Scale(app, 40), h - Scale(app, 78));
             std::wostringstream info;
             info << L"v" << app->qrBundle.qr.version << static_cast<wchar_t>(app->qrBundle.qr.eccLevel)
-                 << L"  |  " << (app->qrCompactMode ? L"КОМПАКТ" : L"ПОЛНЫЙ")
-                 << L"  |  H:" << app->countHigh << L" W:" << app->countWarn << L" I:" << app->countInfo
-                 << L"  |  Клик или Esc — закрыть";
+                 << L"  |  " << (app->qrBundle.isShortened ? gmc::Utf8ToWide(app->qrBundle.url) : L"прямой QR")
+                 << L"  |  " << app->qrBundle.includedRows << L"/" << app->qrBundle.totalRows << L" стр."
+                 << L"  |  Esc — закрыть";
             RECT rInfo = { Scale(app, 12), h - Scale(app, 48), w - Scale(app, 12), h - Scale(app, 14) };
             SelectObject(dc, app->fontMono);
             SetTextColor(dc, kColMuted);
@@ -1831,17 +1884,29 @@ LRESULT CALLBACK QrPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DrawTextW(dc, s1.str().c_str(), -1, &rCounts, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             std::wostringstream s2;
-            s2 << (app->qrCompactMode ? L"КОМПАКТ" : L"ПОЛНЫЙ")
-               << L" · " << app->qrBundle.includedRows << L"/" << app->qrBundle.totalRows
-               << L" стр. (" << app->qrBundle.url.size() << L" б)";
+            if (app->qrShortening) {
+                s2 << L"Сокращение ссылки (clck.ru)...";
+            } else if (app->qrBundle.isShortened) {
+                s2 << gmc::Utf8ToWide(app->qrBundle.shortService)
+                   << L" · " << app->qrBundle.includedRows << L"/" << app->qrBundle.totalRows << L" стр. (полный)";
+            } else if (!app->qrBundle.shortenError.empty() && app->qrUseClicker) {
+                s2 << L"Прямой резерв · " << app->qrBundle.includedRows << L"/" << app->qrBundle.totalRows << L" стр.";
+            } else {
+                s2 << L"Прямой · " << app->qrBundle.includedRows << L"/" << app->qrBundle.totalRows
+                   << L" стр. (" << app->qrBundle.url.size() << L" б)";
+            }
             RECT rFit = { pad, infoY + Scale(app, 18), w - pad, infoY + Scale(app, 36) };
             SelectObject(dc, app->fontSmall);
-            SetTextColor(dc, app->qrBundle.includedRows < app->qrBundle.totalRows ? kColWarn : kColMuted);
+            SetTextColor(dc, app->qrBundle.isShortened ? kColOk
+                           : (app->qrBundle.includedRows < app->qrBundle.totalRows ? kColWarn : kColMuted));
             DrawTextW(dc, s2.str().c_str(), -1, &rFit, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             RECT rHint = { pad, infoY + Scale(app, 36), w - pad, infoY + Scale(app, 54) };
-            SetTextColor(dc, kColDim);
-            DrawTextW(dc, L"Клик по QR — открыть крупно на демке", -1, &rHint, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SetTextColor(dc, app->qrBundle.isShortened ? kColText : kColDim);
+            std::wstring hintTxt = app->qrBundle.isShortened
+                ? gmc::Utf8ToWide(app->qrBundle.url)
+                : L"Клик по QR — открыть крупно на демке";
+            DrawTextW(dc, hintTxt.c_str(), -1, &rHint, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             RECT rEmpty = { pad, Scale(app, 60), w - pad, h - Scale(app, 80) };
             SelectObject(dc, app->fontSmall);
@@ -2302,7 +2367,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                                            0, 0, 0, 0, hwnd, nullptr, hInst, nullptr);
             SetWindowLongPtrW(app->qrPanel, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
             app->btnQrZoom = MakeBtn(app, app->qrPanel, hInst, ID_BTN_QR_ZOOM, L"КРУПНО",  BtnStyle::Flat);
-            app->btnQrMode = MakeBtn(app, app->qrPanel, hInst, ID_BTN_QR_MODE, L"ПОЛНЫЙ",  BtnStyle::Flat);
+            app->btnQrMode = MakeBtn(app, app->qrPanel, hInst, ID_BTN_QR_MODE, L"ПРЯМОЙ",  BtnStyle::Flat);
             app->btnQrHtml = MakeBtn(app, app->qrPanel, hInst, ID_BTN_QR_HTML, L"HTML",    BtnStyle::Primary);
             app->btnQrCopy = MakeBtn(app, app->qrPanel, hInst, ID_BTN_QR_COPY, L"КОП. URL", BtnStyle::Flat);
 
@@ -2517,8 +2582,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case ID_BTN_QR_HTML:  OpenFullHtmlReport(app); break;
                 case ID_BTN_QR_ZOOM:  ShowQrZoomModal(app); break;
                 case ID_BTN_QR_MODE:
-                    app->qrCompactMode = !app->qrCompactMode;
-                    SetWindowTextW(app->btnQrMode, app->qrCompactMode ? L"ПОЛНЫЙ" : L"КОМПАКТ");
+                    app->qrUseClicker = !app->qrUseClicker;
+                    SetWindowTextW(app->btnQrMode, app->qrUseClicker ? L"ПРЯМОЙ" : L"КЛИКЕР");
                     InvalidateRect(app->btnQrMode, nullptr, FALSE);
                     RebuildQrReport(app);
                     {
@@ -2697,8 +2762,35 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        case WM_APP_QR_SHORTENED: {
+            std::unique_ptr<QrShortenResult> res(reinterpret_cast<QrShortenResult*>(lParam));
+            if (!app || !res || res->seq != app->qrGenSeq.load()) return 0;
+            app->qrShortening = false;
+            if (res->ok && res->qr.IsValid()) {
+                app->qrBundle.ok = true;
+                app->qrBundle.url = res->shortUrl;
+                app->qrBundle.fullUrl = res->fullUrl;
+                app->qrBundle.shortService = res->service;
+                app->qrBundle.isShortened = true;
+                app->qrBundle.shortenError.clear();
+                app->qrBundle.qr = std::move(res->qr);
+                app->qrBundle.includedRows = res->includedRows;
+                app->qrBundle.totalRows = res->totalRows;
+                app->qrBundle.jsonBytes = res->jsonBytes;
+                app->qrBundle.deflatedBytes = res->deflatedBytes;
+                app->statusText = L"Короткая ссылка готова: " + gmc::Utf8ToWide(res->shortUrl);
+            } else {
+                app->qrBundle.shortenError = res->error;
+                app->statusText = L"Кликер недоступен — показан прямой QR";
+            }
+            if (app->qrPanel) InvalidateRect(app->qrPanel, nullptr, FALSE);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         case WM_DESTROY: {
             if (app) {
+                if (app->qrAlive) app->qrAlive->store(false);
                 app->shuttingDown.store(true);
                 app->cancelRequested.store(true);
                 if (app->worker.joinable()) app->worker.join();
