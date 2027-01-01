@@ -771,6 +771,142 @@ BranchBaseline LoadBestBranchBaseline(
     return BranchBaseline{};
 }
 
+namespace {
+
+std::string NormalizeVersionTag(std::string v) {
+    v = TrimAscii(v);
+    if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) {
+        v.erase(0, 1);
+    }
+    return TrimAscii(v);
+}
+
+bool ExtractJsonStringField(const std::string& json, const std::string& key, std::string& outVal) {
+    outVal.clear();
+    std::string token = "\"" + key + "\"";
+    size_t pos = json.find(token);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + token.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    std::string val;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '"') {
+            outVal = std::move(val);
+            return true;
+        }
+        if (c == '\\' && pos < json.size()) {
+            char esc = json[pos++];
+            if (esc == '"' || esc == '\\' || esc == '/') val.push_back(esc);
+            else if (esc == 'n') val.push_back('\n');
+            else if (esc == 'r') val.push_back('\r');
+            else if (esc == 't') val.push_back('\t');
+            else val.push_back(esc);
+        } else {
+            val.push_back(c);
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+UpdateCheckResult CheckForGithubUpdate(const std::string& currentVersion) {
+    UpdateCheckResult res;
+    res.localVersion = NormalizeVersionTag(currentVersion.empty() ? std::string(kAppVersionAscii) : currentVersion);
+    std::wstring apiUrl = BuildGithubLatestReleaseApiUrl(kGithubRepoUrl);
+    if (apiUrl.empty()) {
+        res.error = "GitHub URL не задан.";
+        return res;
+    }
+
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {};
+    wchar_t path[1024] = {};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
+    if (!WinHttpCrackUrl(apiUrl.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        res.error = "Некорректный API URL GitHub.";
+        return res;
+    }
+
+    std::wstring ua = L"gcheck/" + Utf8ToWide(res.localVersion);
+    HINTERNET hSession = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        res.error = "WinHttpOpen failed.";
+        return res;
+    }
+    WinHttpSetTimeouts(hSession, 3000, 3000, 4000, 4000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+    HINTERNET hRequest = hConnect ? WinHttpOpenRequest(hConnect, L"GET", path, nullptr,
+                                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                       WINHTTP_FLAG_SECURE) : nullptr;
+    const wchar_t* hdr = L"Accept: application/vnd.github+json\r\n";
+    DWORD statusCode = 0;
+    std::string body;
+    if (hRequest &&
+        WinHttpSendRequest(hRequest, hdr, static_cast<DWORD>(-1),
+                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hRequest, nullptr)) {
+        DWORD sz = sizeof(statusCode);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (statusCode == 200) {
+            constexpr size_t kMaxJson = 128 * 1024;
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < kMaxJson) {
+                size_t toRead = std::min<size_t>(avail, kMaxJson - body.size());
+                std::string chunk(toRead, '\0');
+                DWORD got = 0;
+                if (!WinHttpReadData(hRequest, &chunk[0], static_cast<DWORD>(toRead), &got) || got == 0) break;
+                chunk.resize(got);
+                body += chunk;
+            }
+        } else {
+            res.error = "GitHub HTTP " + std::to_string(statusCode);
+        }
+    } else {
+        res.error = "офлайн или таймаут";
+    }
+
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    if (statusCode != 200 || body.empty()) return res;
+
+    std::string tagRaw;
+    if (!ExtractJsonStringField(body, "tag_name", tagRaw)) {
+        res.error = "В ответе GitHub отсутствует tag_name.";
+        return res;
+    }
+    res.remoteVersion = NormalizeVersionTag(tagRaw);
+    if (res.remoteVersion.empty()) {
+        res.error = "Пустой tag_name на GitHub.";
+        return res;
+    }
+
+    std::string htmlUrl;
+    if (ExtractJsonStringField(body, "html_url", htmlUrl) && htmlUrl.rfind("https://github.com/", 0) == 0) {
+        res.releaseUrl = std::move(htmlUrl);
+    } else {
+        res.releaseUrl = WideToUtf8(BuildGithubReleasesPageUrl(kGithubRepoUrl));
+    }
+
+    res.checked = true;
+    res.updateAvailable = (res.remoteVersion != res.localVersion);
+    return res;
+}
+
 std::string ComputeBufferSha256(const void* data, size_t size) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;

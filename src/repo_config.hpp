@@ -13,6 +13,8 @@ namespace gmc {
 //  - базы веток берутся из встроенных в .exe (src/embedded_baselines.hpp).
 // Когда URL задан, базы загружаются СТРОГО с GitHub (без подмены локальными файлами).
 // =========================================================================
+inline constexpr const wchar_t* kAppVersion = L"1.1.0";
+inline constexpr const char* kAppVersionAscii = "1.1.0";
 inline constexpr const wchar_t* kGithubRepoUrl = L"https://github.com/MrDEDushk4/gcheck";
 inline constexpr const wchar_t* kGithubGitBranch = L"main";
 
@@ -68,6 +70,30 @@ inline std::wstring BuildGithubPagesQrUrl(const std::wstring& repoUrl = kGithubR
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
     }
     return L"https://" + owner + L".github.io/" + repo + L"/r.html";
+}
+
+inline std::wstring BuildGithubLatestReleaseApiUrl(const std::wstring& repoUrl = kGithubRepoUrl) {
+    if (repoUrl.empty()) return {};
+    std::wstring base = repoUrl;
+    while (!base.empty() && base.back() == L'/') base.pop_back();
+    if (base.size() > 4 && base.substr(base.size() - 4) == L".git") {
+        base.resize(base.size() - 4);
+    }
+    const std::wstring prefix = L"https://github.com/";
+    if (base.rfind(prefix, 0) != 0) return {};
+    std::wstring slug = base.substr(prefix.size());
+    if (slug.find(L'/') == std::wstring::npos) return {};
+    return L"https://api.github.com/repos/" + slug + L"/releases/latest";
+}
+
+inline std::wstring BuildGithubReleasesPageUrl(const std::wstring& repoUrl = kGithubRepoUrl) {
+    if (repoUrl.empty()) return {};
+    std::wstring base = repoUrl;
+    while (!base.empty() && base.back() == L'/') base.pop_back();
+    if (base.size() > 4 && base.substr(base.size() - 4) == L".git") {
+        base.resize(base.size() - 4);
+    }
+    return base + L"/releases/latest";
 }
 
 } // namespace gmc

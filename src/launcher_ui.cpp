@@ -10,9 +10,12 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -46,6 +49,7 @@ constexpr int kBaseH = 512;
 constexpr int kCornerR = 15;
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT kAnimTickMs = 10; // высокая частота тиков с timeBeginPeriod(1) для плавных 60+ FPS
+constexpr UINT WM_APP_UPDATE_INFO = WM_APP + 6;
 
 // Палитра тёмного окна настроек (весь текст строго светлый / белый)
 constexpr COLORREF kSetBg      = RGB(34, 34, 34);
@@ -118,6 +122,7 @@ struct LauncherState {
     LauncherSettings* settings = nullptr;
     bool startRequested = false;
     bool closed = false;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
 
     float scale = 1.0f;
     HoverZone hover = HoverZone::None;
@@ -1192,6 +1197,33 @@ LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             st->introElapsed = 0.0f;
             RenderLayeredFrame(st);
             EnsureAnimTimer(st);
+
+            // Асинхронная проверка новой версии на GitHub (не блокирует анимацию и запуск)
+            auto alive = st->alive;
+            std::thread([hwnd, alive]() {
+                auto upd = std::make_unique<UpdateCheckResult>(CheckForGithubUpdate());
+                if (!alive->load()) return;
+                if (PostMessageW(hwnd, WM_APP_UPDATE_INFO, 0, reinterpret_cast<LPARAM>(upd.get()))) {
+                    upd.release();
+                }
+            }).detach();
+            return 0;
+        }
+        case WM_APP_UPDATE_INFO: {
+            std::unique_ptr<UpdateCheckResult> upd(reinterpret_cast<UpdateCheckResult*>(lParam));
+            if (st && st->alive->load() && upd && upd->checked && upd->updateAvailable) {
+                std::wstring msgText =
+                    L"Вышла новая версия gcheck!\n\n"
+                    L"Ваша версия: v" + Utf8ToWide(upd->localVersion) + L"\n"
+                    L"На GitHub: v" + Utf8ToWide(upd->remoteVersion) + L"\n\n"
+                    L"Открыть страницу релизов для скачивания?";
+                if (MessageBoxW(hwnd, msgText.c_str(), L"gcheck — Доступно обновление", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                    if (!upd->releaseUrl.empty()) {
+                        std::wstring urlW = Utf8ToWide(upd->releaseUrl);
+                        ShellExecuteW(hwnd, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                }
+            }
             return 0;
         }
         case WM_TIMER: {
@@ -1304,6 +1336,7 @@ LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         case WM_DESTROY:
             if (st) {
+                if (st->alive) st->alive->store(false);
                 StopAnimTimer(st);
                 CleanupLauncherAssets(st);
                 if (!st->startRequested) st->closed = true;

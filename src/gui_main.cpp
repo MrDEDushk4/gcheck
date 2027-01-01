@@ -2873,8 +2873,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     HDC dc = GetDC(nullptr);
     if (dc) { sysDpi = static_cast<UINT>(GetDeviceCaps(dc, LOGPIXELSX)); ReleaseDC(nullptr, dc); }
 
+    std::wstring title = std::wstring(L"gcheck v") + gmc::kAppVersion;
     HWND hwnd = CreateWindowExW(
-        0, kMainClassName, L"gcheck",
+        0, kMainClassName, title.c_str(),
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         MulDiv(1240, static_cast<int>(sysDpi), 96),

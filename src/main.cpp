@@ -4,6 +4,7 @@
 #include "forensics_extra.hpp"
 #include "gmod_checks.hpp"
 #include "memory_adv.hpp"
+#include "repo_config.hpp"
 #include "utils.hpp"
 
 #include <windows.h>
@@ -316,8 +317,16 @@ int wmain(int argc, wchar_t* argv[]) {
 
     std::ostringstream report;
     EmitLine(report, gmc::Color::Cyan, "========================================================");
-    EmitLine(report, gmc::Color::Cyan, "  gcheck  |  " + gmc::GetTimestamp());
+    EmitLine(report, gmc::Color::Cyan, "  gcheck v" + std::string(gmc::kAppVersionAscii) + "  |  " + gmc::GetTimestamp());
     EmitLine(report, gmc::Color::Cyan, "========================================================");
+    {
+        auto upd = gmc::CheckForGithubUpdate();
+        if (upd.checked && upd.updateAvailable) {
+            EmitLine(report, gmc::Color::Yellow,
+                     "[!] Вышла новая версия gcheck: v" + upd.remoteVersion +
+                     " (ваша версия: v" + upd.localVersion + ") -> " + upd.releaseUrl);
+        }
+    }
     const bool isAdmin = gmc::IsProcessElevated();
     const uint64_t uptimeSec = gmc::GetSystemUptimeSeconds();
     const std::string selfSha256 = gmc::ComputeSelfExeSha256();

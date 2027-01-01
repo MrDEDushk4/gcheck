@@ -116,6 +116,18 @@ BranchBaseline LoadBestBranchBaseline(
     std::string& outError
 );
 
+// Проверка наличия новой версии на GitHub (GET /repos/<owner>/<repo>/releases/latest)
+struct UpdateCheckResult {
+    bool checked = false;
+    bool updateAvailable = false;
+    std::string localVersion;
+    std::string remoteVersion;
+    std::string releaseUrl;
+    std::string error;
+};
+
+UpdateCheckResult CheckForGithubUpdate(const std::string& currentVersion = "");
+
 // SHA-256 произвольного буфера и самого запущенного .exe (самоконтроль целостности)
 std::string ComputeBufferSha256(const void* data, size_t size);
 std::string ComputeSelfExeSha256();
