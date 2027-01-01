@@ -10,3 +10,11 @@ _verify_*
 *.log
 whitelist.txt
 gmod_check_report.*
+
+# Приватные ключи и локальные секреты (НИКОГДА не коммитить!)
+*.key
+*.pem
+*.pfx
+*.p8
+.gcheck_keys/
+server/.dev.vars

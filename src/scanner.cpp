@@ -1,5 +1,6 @@
 #include "scanner.hpp"
 #include "cheats_db.hpp"
+#include "win_raii.hpp"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -15,6 +17,59 @@ namespace gmc {
 namespace {
 
 namespace fs = std::filesystem;
+
+constexpr int kMaxBinScanDepth = 4;
+constexpr size_t kMaxPeFindings = 256;
+constexpr size_t kMaxMemoryRegions = 200000;
+
+void PushWarning(std::vector<std::string>* outWarnings, const std::string& msg) {
+    if (outWarnings) {
+        outWarnings->push_back(msg);
+    }
+}
+
+bool HasBinaryExtension(const std::wstring& extLower) {
+    return extLower == L".dll" || extLower == L".asi" || extLower == L".flt" ||
+           extLower == L".pyd" || extLower == L".mix" || extLower == L".m3d" ||
+           extLower == L".ocx";
+}
+
+bool IsReparsePointEntry(const fs::path& p, std::error_code& ec) {
+    ec.clear();
+    fs::file_status st = fs::symlink_status(p, ec);
+    if (!ec && fs::is_symlink(st)) {
+        return true;
+    }
+    ec.clear();
+    DWORD attrs = GetFileAttributesW(p.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool IsKnownDriverVendorSigner(const std::wstring& signerName) {
+    static const wchar_t* const kVendors[] = {
+        L"nvidia",
+        L"amd",
+        L"intel",
+        L"realtek",
+        L"qualcomm",
+        L"broadcom",
+        L"creative",
+        L"dolby",
+        L"nahimic",
+        L"c-media",
+        L"via technologies",
+        L"conexant",
+        L"elantech",
+        L"synaptics",
+        L"wacom"
+    };
+    for (const wchar_t* v : kVendors) {
+        if (IsSignerMatchingPublisher(signerName, v)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void AnnotateWithCheatIndicators(RiskLevel& risk, std::string& reason, const std::wstring& pathOrName, bool isTrustedOrOk) {
     if (isTrustedOrOk) {
@@ -30,6 +85,66 @@ void AnnotateWithCheatIndicators(RiskLevel& risk, std::string& reason, const std
         return;
     }
     reason += " | Совпадения по базе: " + m.FormatSummary();
+}
+
+void AnnotateWithPeAndRuntime(RiskLevel& risk, std::string& reason, const std::wstring& filePath) {
+    PeMetadata peMeta = ReadPeMetadata(filePath);
+    if (peMeta.isValidPe) {
+        std::wstring combined = peMeta.originalFilename + L" " + peMeta.internalName + L" " +
+                                peMeta.productName + L" " + peMeta.pdbPath;
+        CheatMatchResult mm = MatchCheatIndicators(combined);
+        if (mm.HasStrongCheat()) {
+            risk = RiskLevel::High;
+            reason += " | PE-метаданные: " + mm.FormatSummary();
+            if (!peMeta.originalFilename.empty()) {
+                reason += " (orig: " + WideToUtf8(peMeta.originalFilename) + ")";
+            }
+        } else if (!peMeta.pdbPath.empty()) {
+            CheatMatchResult pdbMatch = MatchCheatIndicators(peMeta.pdbPath);
+            if (pdbMatch.HasStrongSignal()) {
+                risk = RiskLevel::High;
+                reason += " | PDB: " + WideToUtf8(peMeta.pdbPath) + " (" + pdbMatch.FormatSummary() + ")";
+            }
+        }
+    }
+
+    NonLuaArtifactInfo rt = InspectNonLuaArtifact(filePath, false);
+    std::string tags = rt.FormatTags();
+    if (!tags.empty()) {
+        reason += " | [" + tags + "]";
+    }
+    if (rt.hasCheatApiCombo) {
+        risk = RiskLevel::High;
+        reason += " | Чит-признаки: " + rt.traitSummary;
+    }
+}
+
+void AnnotateAlternateDataStreams(const std::wstring& filePath, RiskLevel& risk, std::string& reason) {
+    WIN32_FIND_STREAM_DATA streamData = {};
+    UniqueFindHandle hFind(FindFirstStreamW(filePath.c_str(), FindStreamInfoStandard, &streamData, 0));
+    if (!hFind) {
+        return;
+    }
+
+    size_t adsFound = 0;
+    do {
+        std::wstring streamName(streamData.cStreamName);
+        std::wstring streamLower = ToLower(streamName);
+        if (streamLower == L"::$data" || streamLower.empty()) {
+            continue;
+        }
+        ++adsFound;
+        if (static_cast<int>(risk) < static_cast<int>(RiskLevel::Warn)) {
+            risk = RiskLevel::Warn;
+        }
+        if (adsFound <= 5) {
+            reason += " | Альтернативный поток NTFS (ADS): " + SanitizeSingleLine(WideToUtf8(streamName));
+        }
+    } while (FindNextStreamW(hFind.Get(), &streamData));
+
+    if (adsFound > 5) {
+        reason += " | ... и ещё " + std::to_string(adsFound - 5) + " ADS";
+    }
 }
 
 std::string DetectForeignLanguageRuntime(const std::wstring& modNameLower) {
@@ -75,50 +190,63 @@ std::string DetectForeignLanguageRuntime(const std::wstring& modNameLower) {
 // Toolhelp32 (Module32FirstW/NextW) на Windows с ACP=1252 превращает кириллицу в "???".
 std::wstring ResolveTrueModulePath(HANDLE procHandle, HMODULE baseAddr, const wchar_t* toolhelpFallback) {
     if (procHandle) {
-        wchar_t buf[MAX_PATH * 4] = {};
-
         // 1. Путь прямо из объекта секции ядра (честный UTF-16, защита от подмены PEB->Ldr)
-        DWORD mappedLen = GetMappedFileNameW(procHandle, baseAddr, buf, static_cast<DWORD>(std::size(buf)));
-        if (mappedLen > 0) {
-            std::wstring ntPath(buf, mappedLen);
-            std::wstring dosPath = ConvertNtDevicePathToDosPath(ntPath);
-            if (!dosPath.empty() && dosPath.rfind(L"\\Device\\", 0) != 0) {
-                return NormalizePath(dosPath);
+        for (size_t cap = MAX_PATH * 4; cap <= 32768; cap *= 2) {
+            std::wstring buf(cap, L'\0');
+            DWORD mappedLen = GetMappedFileNameW(procHandle, baseAddr, &buf[0], static_cast<DWORD>(buf.size()));
+            if (mappedLen == 0) {
+                break;
+            }
+            if (mappedLen < buf.size() - 1) {
+                std::wstring ntPath(buf.data(), mappedLen);
+                std::wstring dosPath = ConvertNtDevicePathToDosPath(ntPath);
+                if (!dosPath.empty() && dosPath.rfind(L"\\Device\\", 0) != 0) {
+                    return CanonicalizePath(dosPath);
+                }
+                break;
             }
         }
 
         // 2. Запасной вариант: честный UTF-16 путь из PEB->Ldr через GetModuleFileNameExW
-        DWORD exLen = GetModuleFileNameExW(procHandle, baseAddr, buf, static_cast<DWORD>(std::size(buf)));
-        if (exLen > 0) {
-            return NormalizePath(std::wstring(buf, exLen));
+        for (size_t cap = MAX_PATH * 4; cap <= 32768; cap *= 2) {
+            std::wstring buf(cap, L'\0');
+            DWORD exLen = GetModuleFileNameExW(procHandle, baseAddr, &buf[0], static_cast<DWORD>(buf.size()));
+            if (exLen == 0) {
+                break;
+            }
+            if (exLen < buf.size() - 1) {
+                return CanonicalizePath(std::wstring(buf.data(), exLen));
+            }
         }
     }
-    return toolhelpFallback ? NormalizePath(toolhelpFallback) : L"";
+    return toolhelpFallback ? CanonicalizePath(toolhelpFallback) : L"";
 }
 
 std::wstring QueryProcessImagePath(DWORD pid) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) {
         return {};
     }
-    wchar_t buffer[MAX_PATH * 4] = {};
-    DWORD size = static_cast<DWORD>(std::size(buffer));
-    std::wstring path;
-    if (QueryFullProcessImageNameW(process, 0, buffer, &size)) {
-        path = NormalizePath(buffer);
+    for (size_t cap = MAX_PATH * 4; cap <= 32768; cap *= 2) {
+        std::wstring buffer(cap, L'\0');
+        DWORD size = static_cast<DWORD>(buffer.size());
+        if (QueryFullProcessImageNameW(process.Get(), 0, &buffer[0], &size)) {
+            return CanonicalizePath(std::wstring(buffer.data(), size));
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            break;
+        }
     }
-    CloseHandle(process);
-    return path;
+    return {};
 }
 
 bool CheckIsWow64(DWORD pid) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) {
         return false;
     }
     BOOL isWow64 = FALSE;
-    IsWow64Process(process, &isWow64);
-    CloseHandle(process);
+    IsWow64Process(process.Get(), &isWow64);
     return isWow64 != FALSE;
 }
 
@@ -132,7 +260,8 @@ std::wstring InferGameRootFromExe(const std::wstring& exePath) {
     // Поднимаемся вверх на пару уровней (gmod.exe может лежать в корне или в bin\win64)
     for (int i = 0; i < 4 && !dir.empty(); ++i) {
         std::wstring candidate = NormalizePath(dir.wstring());
-        if (DirectoryExists(candidate + L"\\garrysmod")) {
+        if (DirectoryExists(candidate + L"\\garrysmod") &&
+            FileExists(candidate + L"\\garrysmod\\gameinfo.txt")) {
             return candidate;
         }
         if (dir == dir.parent_path()) {
@@ -144,12 +273,15 @@ std::wstring InferGameRootFromExe(const std::wstring& exePath) {
 }
 
 std::wstring GetWindowsDirNormalized() {
-    wchar_t buf[MAX_PATH] = {};
-    UINT len = GetWindowsDirectoryW(buf, MAX_PATH);
-    if (len == 0) {
-        return L"C:\\Windows";
+    UINT needed = GetWindowsDirectoryW(nullptr, 0);
+    if (needed > 0 && needed < 32768) {
+        std::wstring buf(static_cast<size_t>(needed) + 1, L'\0');
+        UINT len = GetWindowsDirectoryW(&buf[0], static_cast<UINT>(buf.size()));
+        if (len > 0 && len < buf.size()) {
+            return NormalizePath(std::wstring(buf.data(), len));
+        }
     }
-    return NormalizePath(buf);
+    return L"C:\\Windows";
 }
 
 LocationCategory ClassifyPath(
@@ -168,13 +300,66 @@ LocationCategory ClassifyPath(
         }
     }
 
-    if (!windowsDir.empty()) {
-        if (StartsWithInsensitive(path, windowsDir + L"\\")) {
-            return LocationCategory::SystemDir;
+    if (!windowsDir.empty() && StartsWithInsensitive(path, windowsDir + L"\\")) {
+        std::wstring relWin = L"\\" + ToLower(path.substr(windowsDir.size() + 1));
+
+        // Записываемые пользователем/сервисами подпапки внутри Windows считаются небезопасными
+        static const wchar_t* const kWritableWinPrefixes[] = {
+            L"\\temp\\",
+            L"\\tasks\\",
+            L"\\tracing\\",
+            L"\\registration\\",
+            L"\\spool\\drivers\\color\\",
+            L"\\system32\\tasks\\",
+            L"\\syswow64\\tasks\\",
+            L"\\system32\\tracing\\",
+            L"\\syswow64\\tracing\\",
+            L"\\system32\\spool\\drivers\\color\\",
+            L"\\syswow64\\spool\\drivers\\color\\",
+            L"\\system32\\com\\dmp\\",
+            L"\\debug\\"
+        };
+        for (const wchar_t* writable : kWritableWinPrefixes) {
+            if (StartsWithInsensitive(relWin, writable)) {
+                return LocationCategory::UserWritable;
+            }
+        }
+
+        static const wchar_t* const kProtectedWinPrefixes[] = {
+            L"\\system32\\",
+            L"\\syswow64\\",
+            L"\\winsxs\\",
+            L"\\sysnative\\",
+            L"\\systemapps\\",
+            L"\\microsoft.net\\",
+            L"\\assembly\\",
+            L"\\fonts\\"
+        };
+        for (const wchar_t* protectedDir : kProtectedWinPrefixes) {
+            if (StartsWithInsensitive(relWin, protectedDir)) {
+                return LocationCategory::SystemDir;
+            }
         }
     }
 
     if (!steamPath.empty() && StartsWithInsensitive(path, steamPath + L"\\")) {
+        std::wstring relSteam = L"\\" + ToLower(path.substr(steamPath.size() + 1));
+        static const wchar_t* const kWritableSteamPrefixes[] = {
+            L"\\steamapps\\workshop\\",
+            L"\\steamapps\\downloading\\",
+            L"\\steamapps\\temp\\",
+            L"\\steamapps\\shadercache\\",
+            L"\\userdata\\",
+            L"\\logs\\",
+            L"\\dumps\\",
+            L"\\temp\\",
+            L"\\package\\"
+        };
+        for (const wchar_t* writable : kWritableSteamPrefixes) {
+            if (StartsWithInsensitive(relSteam, writable)) {
+                return LocationCategory::UserWritable;
+            }
+        }
         return LocationCategory::SteamDir;
     }
 
@@ -182,7 +367,10 @@ LocationCategory ClassifyPath(
         L"\\temp\\",
         L"\\downloads\\",
         L"\\desktop\\",
+        L"\\documents\\",
+        L"\\onedrive\\",
         L"\\appdata\\",
+        L"\\programdata\\",
         L"\\users\\public\\",
         L"\\$recycle.bin\\"
     };
@@ -196,7 +384,7 @@ LocationCategory ClassifyPath(
 }
 
 bool IsExecutableProtect(DWORD protect) {
-    if (protect & PAGE_GUARD || protect & PAGE_NOACCESS) {
+    if ((protect & PAGE_GUARD) != 0 || (protect & PAGE_NOACCESS) != 0) {
         return false;
     }
     DWORD base = protect & 0xFF;
@@ -206,15 +394,45 @@ bool IsExecutableProtect(DWORD protect) {
            base == PAGE_EXECUTE_WRITECOPY;
 }
 
+void ApplyPathOnlyWhitelistPolicy(
+    RiskLevel& risk,
+    std::string& reason,
+    bool byPathOnly,
+    BaselineMatch baselineMatch,
+    const SignatureInfo& sig,
+    const std::string& branch
+) {
+    if (byPathOnly && baselineMatch == BaselineMatch::Mismatch) {
+        risk = RiskLevel::Warn;
+        reason = "Белый список только по пути НЕ перекрывает несовпадение SHA-256 с эталоном ветки [" +
+                 branch + "] (возможна подмена файла)";
+        return;
+    }
+    if (byPathOnly && sig.status == SignatureStatus::Untrusted) {
+        risk = RiskLevel::Warn;
+        reason = "Белый список только по пути НЕ перекрывает недоверенную или повреждённую подпись";
+        return;
+    }
+    if (byPathOnly && sig.status == SignatureStatus::ReadError) {
+        risk = RiskLevel::Warn;
+        reason = "Белый список только по пути НЕ перекрывает ошибку чтения файла";
+        return;
+    }
+    risk = RiskLevel::Ok;
+    reason = byPathOnly ? "В белом списке (только по пути)" : "В белом списке";
+}
+
 void EvaluateModuleRisk(
     ModuleFinding& m,
+    bool whitelistedByPathOnly,
     const std::wstring& gameRoot,
     const BranchBaseline& baseline,
     const GmodBranchInfo& branchInfo
 ) {
     if (m.whitelisted) {
-        m.risk = RiskLevel::Ok;
-        m.reason = "В белом списке";
+        ApplyPathOnlyWhitelistPolicy(
+            m.risk, m.reason, whitelistedByPathOnly, m.baselineMatch, m.signature, branchInfo.branch
+        );
         return;
     }
 
@@ -253,8 +471,24 @@ void EvaluateModuleRisk(
     switch (m.category) {
         case LocationCategory::SystemDir:
             if (m.signature.IsValid()) {
-                m.risk = RiskLevel::Ok;
-                m.reason = "Системная DLL Windows";
+                if (IsSignerMatchingPublisher(m.signature.signerName, L"microsoft")) {
+                    m.risk = RiskLevel::Ok;
+                    m.reason = "Системная DLL Windows (Microsoft)";
+                } else if (m.signature.status == SignatureStatus::ValidCatalog &&
+                           m.signature.signerName == L"Windows Catalog") {
+                    m.risk = RiskLevel::Info;
+                    m.reason = "Подписана через каталог Windows (издатель не извлечён)";
+                } else if (ContainsInsensitive(m.path, L"\\driverstore\\") &&
+                           IsKnownDriverVendorSigner(m.signature.signerName)) {
+                    m.risk = RiskLevel::Info;
+                    m.reason = "Подписанная DLL драйвера в DriverStore (не Microsoft)";
+                } else if (IsKnownDriverVendorSigner(m.signature.signerName)) {
+                    m.risk = RiskLevel::Info;
+                    m.reason = "Подписанная DLL драйвера/оборудования в папке Windows (не Microsoft)";
+                } else {
+                    m.risk = RiskLevel::Warn;
+                    m.reason = "Неожиданный издатель подписанной DLL в папке Windows (не Microsoft)";
+                }
             } else {
                 m.risk = RiskLevel::High;
                 m.reason = "DLL без подписи в системной папке Windows";
@@ -273,12 +507,17 @@ void EvaluateModuleRisk(
 
         case LocationCategory::GameDir: {
             if (m.signature.IsValid()) {
-                m.risk = RiskLevel::Ok;
-                m.reason = "Подписанный модуль в папке игры";
+                if (baseline.loaded && m.baselineMatch == BaselineMatch::NotInBaseline) {
+                    m.risk = RiskLevel::Warn;
+                    m.reason = "Подписанный модуль в папке игры, но отсутствует в базе ветки [" + branchInfo.branch + "]";
+                } else {
+                    m.risk = RiskLevel::Ok;
+                    m.reason = "Подписанный модуль в папке игры";
+                }
                 return;
             }
             std::wstring relLower = ToLower(MakeRelativePath(gameRoot, m.path));
-            if (IsKnownVanillaUnsignedGmodDll(relLower)) {
+            if (IsKnownVanillaUnsignedGmodDll(relLower, branchInfo.branch)) {
                 if (baseline.loaded) {
                     m.risk = RiskLevel::Warn;
                     m.reason = "Штатное имя, но файл отсутствует в базе ветки [" + branchInfo.branch + "]";
@@ -327,14 +566,19 @@ bool HasPeHeaderInBuffer(const unsigned char* buf, size_t size, bool& outIs64Bit
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
         return false;
     }
-    if (dos->e_lfanew <= 0 || static_cast<size_t>(dos->e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) > size) {
+    if (dos->e_lfanew <= 0) {
         return false;
     }
-    DWORD ntSig = *reinterpret_cast<const DWORD*>(buf + dos->e_lfanew);
+    const size_t lfanew = static_cast<size_t>(dos->e_lfanew);
+    constexpr size_t kNtMinSize = sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+    if (size < kNtMinSize || lfanew > size - kNtMinSize) {
+        return false;
+    }
+    DWORD ntSig = *reinterpret_cast<const DWORD*>(buf + lfanew);
     if (ntSig != IMAGE_NT_SIGNATURE) {
         return false;
     }
-    const auto* fileHeader = reinterpret_cast<const IMAGE_FILE_HEADER*>(buf + dos->e_lfanew + sizeof(DWORD));
+    const auto* fileHeader = reinterpret_cast<const IMAGE_FILE_HEADER*>(buf + lfanew + sizeof(DWORD));
     outIs64Bit = (fileHeader->Machine == IMAGE_FILE_MACHINE_AMD64);
     return fileHeader->Machine == IMAGE_FILE_MACHINE_AMD64 || fileHeader->Machine == IMAGE_FILE_MACHINE_I386;
 }
@@ -342,21 +586,47 @@ bool HasPeHeaderInBuffer(const unsigned char* buf, size_t size, bool& outIs64Bit
 std::string FormatLastError(DWORD err) {
     std::ostringstream oss;
     oss << "код ошибки Windows " << err;
+
+    LPWSTR msgBuf = nullptr;
+    DWORD msgLen = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr,
+        err,
+        MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        reinterpret_cast<LPWSTR>(&msgBuf),
+        0,
+        nullptr
+    );
+    auto freeBuf = MakeScopeExit([&]() {
+        if (msgBuf) {
+            LocalFree(msgBuf);
+        }
+    });
+
+    if (msgLen > 0 && msgBuf) {
+        std::wstring msg(msgBuf, msgLen);
+        while (!msg.empty() && (msg.back() == L'\r' || msg.back() == L'\n' || msg.back() == L' ')) {
+            msg.pop_back();
+        }
+        if (!msg.empty()) {
+            oss << " (" << SanitizeSingleLine(WideToUtf8(msg)) << ")";
+        }
+    }
+
     if (err == ERROR_ACCESS_DENIED) {
-        oss << " (отказано в доступе — попробуйте запустить от имени администратора)";
+        oss << " — попробуйте запустить от имени администратора";
     }
     return oss.str();
 }
 
 } // namespace
 
-bool IsKnownVanillaUnsignedGmodDll(const std::wstring& relPathLower) {
-    // Известные штатные библиотеки Garry's Mod без встроенной подписи Authenticode
-    // для всех веток (public, dev, prerelease, x86-64 / Chromium).
+bool IsKnownVanillaUnsignedGmodDll(const std::wstring& relPathLower, const std::string& branch) {
+    // Известные штатные библиотеки Garry's Mod без встроенной подписи Authenticode.
     // ВНИМАНИЕ: совпадение имени НЕ считается доказательством подлинности (уровень INFO, не OK) —
     // для точной защиты от подмены используется SHA-256 эталонной базы ветки!
-    static const std::unordered_set<std::wstring> kKnownRelPaths = {
-        // bin\ (32-bit / public / dev / prerelease / x86-64)
+    static const std::unordered_set<std::wstring> kCommonRelPaths = {
+        // bin\ (32-bit / общие)
         L"bin\\chrome_elf.dll",
         L"bin\\gameanalytics.dll",
         L"bin\\icudt42.dll",
@@ -368,33 +638,66 @@ bool IsKnownVanillaUnsignedGmodDll(const std::wstring& relPathLower) {
         L"bin\\sdl2.dll",
         L"bin\\vphysics.dll",
         L"bin\\widevinecdmadapter.dll",
-        // Legacy Awesomium (старые/публичные сборки)
-        L"bin\\awesomium.dll",
-        L"bin\\icudt.dll",
-        L"bin\\avcodec-53.dll",
-        L"bin\\avformat-53.dll",
-        L"bin\\avutil-51.dll",
-        // bin\win64\ (x86-64 / Chromium)
+        // bin\win64\ (общие)
         L"bin\\win64\\chrome_elf.dll",
         L"bin\\win64\\gameanalytics.dll",
         L"bin\\win64\\hlmvplusplus.dll",
-        L"bin\\win64\\holly.dll",
-        L"bin\\win64\\holly_ogg.dll",
-        L"bin\\win64\\holly_webm.dll",
         L"bin\\win64\\libcef.dll",
         L"bin\\win64\\libegl.dll",
         L"bin\\win64\\libglesv2.dll",
         L"bin\\win64\\sdl2.dll",
         L"bin\\win64\\vphysics.dll",
-        // garrysmod\bin\ и garrysmod\bin\win64\ (public / prerelease / dev)
+        // Файлы внутри garrysmod\bin
         L"garrysmod\\bin\\holly.dll",
         L"garrysmod\\bin\\holly_ogg.dll",
-        L"garrysmod\\bin\\holly_webm.dll",
-        L"garrysmod\\bin\\win64\\holly.dll",
-        L"garrysmod\\bin\\win64\\holly_ogg.dll",
-        L"garrysmod\\bin\\win64\\holly_webm.dll"
+        L"garrysmod\\bin\\holly_webm.dll"
     };
-    return kKnownRelPaths.find(relPathLower) != kKnownRelPaths.end();
+
+    if (kCommonRelPaths.find(relPathLower) != kCommonRelPaths.end()) {
+        return true;
+    }
+
+    const std::string b = ToLowerAscii(branch);
+
+    // Legacy Awesomium (public / prerelease)
+    if (b.empty() || b == "public" || b == "prerelease") {
+        static const std::unordered_set<std::wstring> kAwesomiumPaths = {
+            L"bin\\awesomium.dll",
+            L"bin\\icudt.dll",
+            L"bin\\avcodec-53.dll",
+            L"bin\\avformat-53.dll",
+            L"bin\\avutil-51.dll"
+        };
+        if (kAwesomiumPaths.find(relPathLower) != kAwesomiumPaths.end()) {
+            return true;
+        }
+    }
+
+    // holly* в bin\win64\ (x86-64)
+    if (b.empty() || b == "x86-64") {
+        static const std::unordered_set<std::wstring> kWin64HollyPaths = {
+            L"bin\\win64\\holly.dll",
+            L"bin\\win64\\holly_ogg.dll",
+            L"bin\\win64\\holly_webm.dll"
+        };
+        if (kWin64HollyPaths.find(relPathLower) != kWin64HollyPaths.end()) {
+            return true;
+        }
+    }
+
+    // holly* в garrysmod\bin\win64\ (dev)
+    if (b.empty() || b == "dev") {
+        static const std::unordered_set<std::wstring> kDevGmWin64HollyPaths = {
+            L"garrysmod\\bin\\win64\\holly.dll",
+            L"garrysmod\\bin\\win64\\holly_ogg.dll",
+            L"garrysmod\\bin\\win64\\holly_webm.dll"
+        };
+        if (kDevGmWin64HollyPaths.find(relPathLower) != kDevGmWin64HollyPaths.end()) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 std::vector<ProcessInfo> FindGmodProcesses(uint32_t explicitPid) {
@@ -415,14 +718,14 @@ std::vector<ProcessInfo> FindGmodProcesses(uint32_t explicitPid) {
         return results;
     }
 
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) {
+    UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snap) {
         return results;
     }
 
     PROCESSENTRY32W entry = {};
     entry.dwSize = sizeof(entry);
-    if (Process32FirstW(snap, &entry)) {
+    if (Process32FirstW(snap.Get(), &entry)) {
         do {
             std::wstring nameLower = ToLower(entry.szExeFile);
             bool isGmodName = (nameLower == L"gmod.exe");
@@ -448,10 +751,9 @@ std::vector<ProcessInfo> FindGmodProcesses(uint32_t explicitPid) {
             info.gameRoot = InferGameRootFromExe(exePath);
             info.isWow64 = CheckIsWow64(entry.th32ProcessID);
             results.push_back(info);
-        } while (Process32NextW(snap, &entry));
+        } while (Process32NextW(snap.Get(), &entry));
     }
 
-    CloseHandle(snap);
     return results;
 }
 
@@ -466,13 +768,13 @@ std::vector<ModuleFinding> ScanProcessModules(
     std::vector<ModuleFinding> findings;
     outError.clear();
 
-    HANDLE snap = INVALID_HANDLE_VALUE;
+    UniqueHandle snap;
     DWORD lastErr = 0;
 
     // Рекомендация Microsoft: повторять вызов при ERROR_BAD_LENGTH
     for (int attempt = 0; attempt < 5; ++attempt) {
-        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, proc.pid);
-        if (snap != INVALID_HANDLE_VALUE) {
+        snap.Reset(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, proc.pid));
+        if (snap) {
             break;
         }
         lastErr = GetLastError();
@@ -482,34 +784,58 @@ std::vector<ModuleFinding> ScanProcessModules(
         Sleep(50);
     }
 
-    if (snap == INVALID_HANDLE_VALUE) {
+    if (!snap) {
         outError = "Не удалось получить список модулей: " + FormatLastError(lastErr);
         return findings;
     }
 
     std::wstring windowsDir = GetWindowsDirNormalized();
+    std::wstring primaryExeLower = proc.exePath.empty() ? L"" : ToLower(CanonicalizePath(proc.exePath));
 
     // Открываем процесс для получения честных UTF-16 путей (в обход ANSI-ограничения Toolhelp32)
-    HANDLE procHandle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, proc.pid);
+    UniqueHandle procHandle(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, proc.pid));
     if (!procHandle) {
-        procHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, proc.pid);
+        procHandle.Reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, proc.pid));
     }
+
+    std::unordered_set<std::wstring> seenModules;
+    bool firstModule = true;
+    bool skippedPrimaryExe = false;
 
     MODULEENTRY32W mod = {};
     mod.dwSize = sizeof(mod);
-    if (Module32FirstW(snap, &mod)) {
+    if (Module32FirstW(snap.Get(), &mod)) {
         do {
             ModuleFinding item;
             item.baseAddress = reinterpret_cast<uintptr_t>(mod.modBaseAddr);
             item.size = mod.modBaseSize;
-            item.path = ResolveTrueModulePath(procHandle, reinterpret_cast<HMODULE>(mod.modBaseAddr), mod.szExePath);
+            item.path = ResolveTrueModulePath(procHandle.Get(), reinterpret_cast<HMODULE>(mod.modBaseAddr), mod.szExePath);
             item.name = fs::path(item.path).filename().wstring();
             if (item.name.empty()) {
                 item.name = mod.szModule;
             }
 
+            std::wstring pathLower = ToLower(item.path);
             std::wstring ext = ToLower(fs::path(item.path).extension().wstring());
-            if (ext == L".exe") {
+
+            // Пропускаем только основной исполняемый файл процесса (а не любой загруженный .exe)
+            bool isPrimaryExe = false;
+            if (!skippedPrimaryExe) {
+                if (!primaryExeLower.empty() && pathLower == primaryExeLower) {
+                    isPrimaryExe = true;
+                } else if (firstModule && ext == L".exe") {
+                    isPrimaryExe = true;
+                }
+            }
+            firstModule = false;
+            if (isPrimaryExe) {
+                skippedPrimaryExe = true;
+                continue;
+            }
+
+            std::wostringstream keyStream;
+            keyStream << std::hex << item.baseAddress << L'|' << pathLower;
+            if (!seenModules.insert(keyStream.str()).second) {
                 continue;
             }
 
@@ -527,11 +853,12 @@ std::vector<ModuleFinding> ScanProcessModules(
                 item.baselineMatch = baseline.Check(relPath, item.sha256);
             }
 
-            item.whitelisted = whitelist.IsWhitelisted(item.path, item.sha256);
-            EvaluateModuleRisk(item, proc.gameRoot, baseline, branchInfo);
+            bool whitelistedByPathOnly = false;
+            item.whitelisted = whitelist.IsWhitelisted(item.path, item.sha256, &whitelistedByPathOnly);
+            EvaluateModuleRisk(item, whitelistedByPathOnly, proc.gameRoot, baseline, branchInfo);
 
             // Детект чужих языковых runtime внутри процесса GMod (C#/.NET, Python, JVM, Mono, Node, AHK, Ruby, Perl, внешний Lua)
-            if (!item.whitelisted) {
+            if (!(item.whitelisted && item.risk == RiskLevel::Ok)) {
                 std::string foreignRt = DetectForeignLanguageRuntime(ToLower(item.name));
                 if (!foreignRt.empty()) {
                     bool isUnsignedOrExternal = (!item.signature.IsValid() || item.category != LocationCategory::SystemDir);
@@ -540,44 +867,27 @@ std::vector<ModuleFinding> ScanProcessModules(
                     } else if (item.risk == RiskLevel::Ok || item.risk == RiskLevel::Info) {
                         item.risk = RiskLevel::Warn;
                     }
-                    item.reason = "Сторонний runtime [" + foreignRt + "] внутри gmod.exe (возможен чит не на Lua) | " + item.reason;
+                    item.reason = "Сторонний runtime [" + foreignRt + "] внутри " +
+                                  SanitizeSingleLine(WideToUtf8(proc.exeName.empty() ? L"процесса" : proc.exeName)) +
+                                  " (возможен чит не на Lua) | " + item.reason;
                 }
             }
 
-            AnnotateWithCheatIndicators(item.risk, item.reason, item.path, item.risk == RiskLevel::Ok);
-            // Для неподписанных сторонних DLL проверяем также внутренние PE-метаданные (OriginalFilename / PDB) и признаки языка/чит-API
+            // Для подписанных DLL в GameDir, не подтверждённых эталоном, всё равно проверяем чит-индикаторы
+            bool skipCheatIndicators = (item.risk == RiskLevel::Ok) &&
+                !(item.category == LocationCategory::GameDir &&
+                  item.baselineMatch != BaselineMatch::Match &&
+                  !item.whitelisted);
+            AnnotateWithCheatIndicators(item.risk, item.reason, item.path, skipCheatIndicators);
+
+            // Для неподписанных сторонних DLL проверяем PE-метаданные (OriginalFilename / PDB) и признаки языка/чит-API
             if (item.risk != RiskLevel::Ok && !item.signature.IsValid() && item.category != LocationCategory::SystemDir) {
-                PeMetadata peMeta = ReadPeMetadata(item.path);
-                if (peMeta.isValidPe) {
-                    std::wstring combined = peMeta.originalFilename + L" " + peMeta.internalName + L" " +
-                                            peMeta.productName + L" " + peMeta.pdbPath;
-                    CheatMatchResult mm = MatchCheatIndicators(combined);
-                    if (mm.HasStrongCheat()) {
-                        item.risk = RiskLevel::High;
-                        item.reason += " | PE-метаданные: " + mm.FormatSummary();
-                        if (!peMeta.originalFilename.empty()) {
-                            item.reason += " (orig: " + WideToUtf8(peMeta.originalFilename) + ")";
-                        }
-                    } else if (!peMeta.pdbPath.empty() && MatchCheatIndicators(peMeta.pdbPath).HasStrongSignal()) {
-                        item.reason += " | PDB: " + WideToUtf8(peMeta.pdbPath);
-                    }
-                }
-                NonLuaArtifactInfo rt = InspectNonLuaArtifact(item.path, false);
-                std::string tags = rt.FormatTags();
-                if (!tags.empty()) item.reason += " | [" + tags + "]";
-                if (rt.hasCheatApiCombo) {
-                    item.risk = RiskLevel::High;
-                    item.reason += " | Чит-признаки: " + rt.traitSummary;
-                }
+                AnnotateWithPeAndRuntime(item.risk, item.reason, item.path);
             }
-            findings.push_back(std::move(item));
-        } while (Module32NextW(snap, &mod));
-    }
 
-    if (procHandle) {
-        CloseHandle(procHandle);
+            findings.push_back(std::move(item));
+        } while (Module32NextW(snap.Get(), &mod));
     }
-    CloseHandle(snap);
 
     std::sort(findings.begin(), findings.end(), [](const ModuleFinding& a, const ModuleFinding& b) {
         if (a.risk != b.risk) {
@@ -593,7 +903,8 @@ std::vector<DiskFinding> ScanGameDirectories(
     const std::wstring& gameRoot,
     const Whitelist& whitelist,
     const BranchBaseline& baseline,
-    const GmodBranchInfo& branchInfo
+    const GmodBranchInfo& branchInfo,
+    std::vector<std::string>* outWarnings
 ) {
     std::vector<DiskFinding> findings;
     if (gameRoot.empty() || !DirectoryExists(gameRoot)) {
@@ -603,97 +914,162 @@ std::vector<DiskFinding> ScanGameDirectories(
     struct TargetDir {
         std::wstring relPath;
         bool isLuaBin;
-        bool recursive;
     };
 
+    // Подпапки win64 указываем раньше родительских, чтобы у файлов сохранялся точный relativeGroup
     const std::vector<TargetDir> targets = {
-        { L"garrysmod\\lua\\bin", true, true },
-        { L"bin", false, false },
-        { L"bin\\win64", false, false },
-        { L"garrysmod\\bin", false, false },
-        { L"garrysmod\\bin\\win64", false, false }
+        { L"garrysmod\\lua\\bin", true },
+        { L"bin\\win64", false },
+        { L"bin", false },
+        { L"garrysmod\\bin\\win64", false },
+        { L"garrysmod\\bin", false }
     };
+
+    std::unordered_set<std::wstring> seenFiles;
 
     for (const auto& t : targets) {
         fs::path fullDir = fs::path(gameRoot) / t.relPath;
         std::error_code ec;
-        if (!fs::exists(fullDir, ec) || !fs::is_directory(fullDir, ec)) {
+        if (!fs::exists(fullDir, ec)) {
+            if (ec) {
+                PushWarning(outWarnings, "Ошибка доступа к " + WideToUtf8(fullDir.wstring()) + ": " + ec.message());
+            }
+            continue;
+        }
+        if (IsReparsePointEntry(fullDir, ec)) {
+            PushWarning(outWarnings, "Обнаружена ссылка/reparse point на папку (пропущено): " + WideToUtf8(fullDir.wstring()));
+            continue;
+        }
+        if (!fs::is_directory(fullDir, ec)) {
             continue;
         }
 
-        auto processEntry = [&](const fs::directory_entry& entry) {
-            if (!entry.is_regular_file(ec)) {
-                return;
-            }
-            std::wstring ext = ToLower(entry.path().extension().wstring());
-            if (ext != L".dll" && ext != L".asi" && ext != L".flt" && ext != L".pyd") {
-                return;
-            }
+        fs::recursive_directory_iterator it(fullDir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            PushWarning(outWarnings, "Не удалось открыть каталог " + WideToUtf8(fullDir.wstring()) + ": " + ec.message());
+            continue;
+        }
+        fs::recursive_directory_iterator end;
 
-            std::wstring fullPath = NormalizePath(entry.path().wstring());
-            DiskFinding df;
-            df.path = fullPath;
-            df.relPath = MakeRelativePath(gameRoot, fullPath);
-            df.relativeGroup = t.relPath;
-            df.signature = VerifyFileSignature(fullPath);
-            df.sha256 = ComputeFileSha256(fullPath);
-            df.whitelisted = whitelist.IsWhitelisted(fullPath, df.sha256);
-
-            if (!t.isLuaBin && baseline.loaded) {
-                df.baselineMatch = baseline.Check(df.relPath, df.sha256);
+        while (it != end) {
+            if (it.depth() >= kMaxBinScanDepth) {
+                it.disable_recursion_pending();
             }
 
-            if (df.whitelisted) {
-                df.risk = RiskLevel::Ok;
-                df.reason = "В белом списке";
-            } else if (t.isLuaBin) {
-                df.risk = RiskLevel::High;
-                df.reason = "Бинарный модуль в garrysmod\\lua\\bin (не входит в чистую игру)";
-            } else if (baseline.loaded && df.baselineMatch == BaselineMatch::Mismatch) {
-                df.risk = RiskLevel::High;
-                df.reason = "ХЭШ НЕ СОВПАДАЕТ с эталоном ветки [" + branchInfo.branch + "] (подмена файла или обновление игры)";
-            } else if (baseline.loaded && df.baselineMatch == BaselineMatch::Match) {
-                df.risk = RiskLevel::Ok;
-                df.reason = "Подтверждён эталонным SHA-256 ветки [" + branchInfo.branch + "]";
-            } else if (df.signature.status == SignatureStatus::ReadError) {
-                df.risk = RiskLevel::High;
-                df.reason = "Не удалось открыть файл для проверки";
-            } else if (df.signature.status == SignatureStatus::Untrusted) {
-                df.risk = RiskLevel::High;
-                df.reason = "Недоверенная цифровая подпись в папке bin";
-            } else if (df.signature.IsValid()) {
-                df.risk = RiskLevel::Ok;
-                df.reason = "Подписанный файл в папке bin";
-            } else {
-                std::wstring relLower = ToLower(df.relPath);
-                if (IsKnownVanillaUnsignedGmodDll(relLower)) {
-                    if (baseline.loaded) {
-                        df.risk = RiskLevel::Warn;
-                        df.reason = "Штатное имя, но файл отсутствует в эталонной базе ветки [" + branchInfo.branch + "]";
-                    } else {
-                        df.risk = RiskLevel::Info;
-                        df.reason = "Известная штатная DLL GMod без подписи (для сверки SHA-256: --gen-baseline)";
+            const fs::path entryPath = it->path();
+            std::error_code entryEc;
+            if (IsReparsePointEntry(entryPath, entryEc)) {
+                PushWarning(outWarnings, "Обнаружена ссылка/reparse point (пропущено): " + WideToUtf8(entryPath.wstring()));
+                it.disable_recursion_pending();
+                entryEc.clear();
+                it.increment(ec);
+                if (ec) {
+                    PushWarning(outWarnings, "Ошибка обхода " + WideToUtf8(t.relPath) + ": " + ec.message());
+                    ec.clear();
+                }
+                continue;
+            }
+
+            bool isFile = it->is_regular_file(entryEc);
+            if (entryEc) {
+                PushWarning(outWarnings, "Ошибка чтения записи " + WideToUtf8(entryPath.wstring()) + ": " + entryEc.message());
+                entryEc.clear();
+            }
+
+            if (isFile) {
+                std::wstring fullPath = CanonicalizePath(entryPath.wstring());
+                std::wstring key = ToLower(fullPath);
+                std::wstring ext = ToLower(entryPath.extension().wstring());
+                bool knownExt = HasBinaryExtension(ext);
+                bool disguisedPe = false;
+
+                if (!knownExt && t.isLuaBin) {
+                    disguisedPe = FileStartsWithPeMagic(fullPath);
+                }
+
+                if ((knownExt || disguisedPe) && seenFiles.insert(key).second) {
+                    DiskFinding df;
+                    df.path = fullPath;
+                    df.relPath = MakeRelativePath(gameRoot, fullPath);
+                    df.relativeGroup = t.relPath;
+                    df.signature = VerifyFileSignature(fullPath);
+                    df.sha256 = ComputeFileSha256(fullPath);
+
+                    bool byPathOnly = false;
+                    df.whitelisted = whitelist.IsWhitelisted(fullPath, df.sha256, &byPathOnly);
+
+                    if (!t.isLuaBin && baseline.loaded) {
+                        df.baselineMatch = baseline.Check(df.relPath, df.sha256);
                     }
-                } else if (baseline.loaded) {
-                    df.risk = RiskLevel::High;
-                    df.reason = "Неизвестный файл без подписи, отсутствует в эталонной базе ветки [" + branchInfo.branch + "]";
-                } else {
-                    df.risk = RiskLevel::Warn;
-                    df.reason = "Неизвестный файл без подписи в папке bin (проверить на подмену/инжект)";
+
+                    if (df.whitelisted) {
+                        ApplyPathOnlyWhitelistPolicy(
+                            df.risk, df.reason, byPathOnly, df.baselineMatch, df.signature, branchInfo.branch
+                        );
+                    } else if (t.isLuaBin) {
+                        df.risk = RiskLevel::High;
+                        df.reason = disguisedPe
+                            ? "PE-бинарник с нестандартным расширением в garrysmod\\lua\\bin"
+                            : "Бинарный модуль в garrysmod\\lua\\bin (не входит в чистую игру)";
+                    } else if (baseline.loaded && df.baselineMatch == BaselineMatch::Mismatch) {
+                        df.risk = RiskLevel::High;
+                        df.reason = "ХЭШ НЕ СОВПАДАЕТ с эталоном ветки [" + branchInfo.branch + "] (подмена файла или обновление игры)";
+                    } else if (baseline.loaded && df.baselineMatch == BaselineMatch::Match) {
+                        df.risk = RiskLevel::Ok;
+                        df.reason = "Подтверждён эталонным SHA-256 ветки [" + branchInfo.branch + "]";
+                    } else if (df.signature.status == SignatureStatus::ReadError) {
+                        df.risk = RiskLevel::High;
+                        df.reason = "Не удалось открыть файл для проверки";
+                    } else if (df.signature.status == SignatureStatus::Untrusted) {
+                        df.risk = RiskLevel::High;
+                        df.reason = "Недоверенная цифровая подпись в папке bin";
+                    } else if (df.signature.IsValid()) {
+                        if (baseline.loaded && df.baselineMatch == BaselineMatch::NotInBaseline) {
+                            df.risk = RiskLevel::Warn;
+                            df.reason = "Подписанный файл в папке bin, но отсутствует в эталонной базе ветки [" + branchInfo.branch + "]";
+                        } else {
+                            df.risk = RiskLevel::Ok;
+                            df.reason = "Подписанный файл в папке bin";
+                        }
+                    } else {
+                        std::wstring relLower = ToLower(df.relPath);
+                        if (IsKnownVanillaUnsignedGmodDll(relLower, branchInfo.branch)) {
+                            if (baseline.loaded) {
+                                df.risk = RiskLevel::Warn;
+                                df.reason = "Штатное имя, но файл отсутствует в эталонной базе ветки [" + branchInfo.branch + "]";
+                            } else {
+                                df.risk = RiskLevel::Info;
+                                df.reason = "Известная штатная DLL GMod без подписи (для сверки SHA-256: --gen-baseline)";
+                            }
+                        } else if (baseline.loaded) {
+                            df.risk = RiskLevel::High;
+                            df.reason = "Неизвестный файл без подписи, отсутствует в эталонной базе ветки [" + branchInfo.branch + "]";
+                        } else {
+                            df.risk = RiskLevel::Warn;
+                            df.reason = "Неизвестный файл без подписи в папке bin (проверить на подмену/инжект)";
+                        }
+                    }
+
+                    bool skipCheatIndicators = (df.risk == RiskLevel::Ok) &&
+                        !(!t.isLuaBin && df.baselineMatch != BaselineMatch::Match && !df.whitelisted);
+                    AnnotateWithCheatIndicators(df.risk, df.reason, df.path, skipCheatIndicators);
+
+                    // Проверка PE-метаданных и признаков не-Lua / чит-API для неподписанных или недоверенных файлов
+                    if (df.risk != RiskLevel::Ok && !df.signature.IsValid()) {
+                        AnnotateWithPeAndRuntime(df.risk, df.reason, df.path);
+                    }
+
+                    // Проверка альтернативных потоков данных NTFS (ADS)
+                    AnnotateAlternateDataStreams(df.path, df.risk, df.reason);
+
+                    findings.push_back(std::move(df));
                 }
             }
 
-            AnnotateWithCheatIndicators(df.risk, df.reason, df.path, df.risk == RiskLevel::Ok);
-            findings.push_back(std::move(df));
-        };
-
-        if (t.recursive) {
-            for (const auto& entry : fs::recursive_directory_iterator(fullDir, fs::directory_options::skip_permission_denied, ec)) {
-                processEntry(entry);
-            }
-        } else {
-            for (const auto& entry : fs::directory_iterator(fullDir, fs::directory_options::skip_permission_denied, ec)) {
-                processEntry(entry);
+            it.increment(ec);
+            if (ec) {
+                PushWarning(outWarnings, "Ошибка обхода " + WideToUtf8(t.relPath) + ": " + ec.message());
+                ec.clear();
             }
         }
     }
@@ -710,54 +1086,122 @@ std::vector<DiskFinding> ScanGameDirectories(
 
 std::vector<BaselineEntry> CollectBaselineEntries(
     const std::wstring& gameRoot,
-    size_t& outLuaBinCount
+    size_t& outLuaBinCount,
+    std::vector<std::string>* outWarnings,
+    size_t* outFailedCount
 ) {
     std::vector<BaselineEntry> entries;
     outLuaBinCount = 0;
+    if (outFailedCount) {
+        *outFailedCount = 0;
+    }
 
     if (gameRoot.empty() || !DirectoryExists(gameRoot)) {
         return entries;
     }
 
-    std::error_code ec;
-
     // Считаем файлы в garrysmod\lua\bin, но НИКОГДА не включаем их в эталон
     fs::path luaBinDir = fs::path(gameRoot) / L"garrysmod\\lua\\bin";
-    if (fs::exists(luaBinDir, ec) && fs::is_directory(luaBinDir, ec)) {
-        for (const auto& entry : fs::recursive_directory_iterator(luaBinDir, fs::directory_options::skip_permission_denied, ec)) {
-            if (!entry.is_regular_file(ec)) {
-                continue;
-            }
-            std::wstring ext = ToLower(entry.path().extension().wstring());
-            if (ext == L".dll" || ext == L".asi" || ext == L".flt") {
-                ++outLuaBinCount;
+    std::error_code ec;
+    if (fs::exists(luaBinDir, ec) && !IsReparsePointEntry(luaBinDir, ec) && fs::is_directory(luaBinDir, ec)) {
+        fs::recursive_directory_iterator it(luaBinDir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            PushWarning(outWarnings, "Не удалось открыть garrysmod\\lua\\bin: " + ec.message());
+            ec.clear();
+        } else {
+            fs::recursive_directory_iterator end;
+            while (it != end) {
+                if (it.depth() >= kMaxBinScanDepth) {
+                    it.disable_recursion_pending();
+                }
+                std::error_code entryEc;
+                if (IsReparsePointEntry(it->path(), entryEc)) {
+                    PushWarning(outWarnings, "Reparse point в garrysmod\\lua\\bin пропущен: " + WideToUtf8(it->path().wstring()));
+                    it.disable_recursion_pending();
+                } else if (it->is_regular_file(entryEc)) {
+                    std::wstring ext = ToLower(it->path().extension().wstring());
+                    if (HasBinaryExtension(ext)) {
+                        ++outLuaBinCount;
+                    }
+                }
+                it.increment(ec);
+                if (ec) {
+                    PushWarning(outWarnings, "Ошибка обхода garrysmod\\lua\\bin: " + ec.message());
+                    ec.clear();
+                }
             }
         }
     }
 
     const std::vector<std::wstring> dirs = {
-        L"bin",
         L"bin\\win64",
-        L"garrysmod\\bin",
-        L"garrysmod\\bin\\win64"
+        L"bin",
+        L"garrysmod\\bin\\win64",
+        L"garrysmod\\bin"
     };
+    std::unordered_set<std::wstring> seenFiles;
+
     for (const auto& relDir : dirs) {
         fs::path fullDir = fs::path(gameRoot) / relDir;
-        if (!fs::exists(fullDir, ec) || !fs::is_directory(fullDir, ec)) {
+        ec.clear();
+        if (!fs::exists(fullDir, ec)) {
+            if (ec) {
+                PushWarning(outWarnings, "Ошибка доступа к " + WideToUtf8(fullDir.wstring()) + ": " + ec.message());
+            }
             continue;
         }
-        for (const auto& entry : fs::directory_iterator(fullDir, fs::directory_options::skip_permission_denied, ec)) {
-            if (!entry.is_regular_file(ec)) {
-                continue;
+        if (IsReparsePointEntry(fullDir, ec)) {
+            PushWarning(outWarnings, "Reparse point пропущен при сборе эталона: " + WideToUtf8(fullDir.wstring()));
+            continue;
+        }
+        if (!fs::is_directory(fullDir, ec)) {
+            continue;
+        }
+
+        fs::recursive_directory_iterator it(fullDir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            PushWarning(outWarnings, "Не удалось открыть " + WideToUtf8(fullDir.wstring()) + ": " + ec.message());
+            continue;
+        }
+        fs::recursive_directory_iterator end;
+
+        while (it != end) {
+            if (it.depth() >= kMaxBinScanDepth) {
+                it.disable_recursion_pending();
             }
-            std::wstring ext = ToLower(entry.path().extension().wstring());
-            if (ext != L".dll" && ext != L".asi" && ext != L".flt") {
-                continue;
+
+            const fs::path entryPath = it->path();
+            std::error_code entryEc;
+            if (IsReparsePointEntry(entryPath, entryEc)) {
+                PushWarning(outWarnings, "Reparse point пропущен при сборе эталона: " + WideToUtf8(entryPath.wstring()));
+                it.disable_recursion_pending();
+            } else if (it->is_regular_file(entryEc)) {
+                std::wstring ext = ToLower(entryPath.extension().wstring());
+                if (HasBinaryExtension(ext)) {
+                    std::wstring fullPath = CanonicalizePath(entryPath.wstring());
+                    if (seenFiles.insert(ToLower(fullPath)).second) {
+                        std::string hashErr;
+                        std::string hash = ComputeFileSha256(fullPath, &hashErr);
+                        if (!hash.empty()) {
+                            entries.push_back({ hash, MakeRelativePath(gameRoot, fullPath) });
+                        } else {
+                            if (outFailedCount) {
+                                ++(*outFailedCount);
+                            }
+                            PushWarning(outWarnings,
+                                "Не удалось вычислить SHA-256 для " + WideToUtf8(fullPath) +
+                                (hashErr.empty() ? "" : (": " + hashErr)));
+                        }
+                    }
+                }
+            } else if (entryEc) {
+                PushWarning(outWarnings, "Ошибка чтения записи " + WideToUtf8(entryPath.wstring()) + ": " + entryEc.message());
             }
-            std::wstring fullPath = NormalizePath(entry.path().wstring());
-            std::string hash = ComputeFileSha256(fullPath);
-            if (!hash.empty()) {
-                entries.push_back({ hash, MakeRelativePath(gameRoot, fullPath) });
+
+            it.increment(ec);
+            if (ec) {
+                PushWarning(outWarnings, "Ошибка обхода " + WideToUtf8(relDir) + ": " + ec.message());
+                ec.clear();
             }
         }
     }
@@ -772,7 +1216,7 @@ std::vector<BaselineEntry> CollectBaselineEntries(
 MemoryScanResult ScanPrivateExecutableMemory(uint32_t pid) {
     MemoryScanResult res;
 
-    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    UniqueHandle process(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
     if (!process) {
         res.error = "Не удалось открыть процесс для сканирования памяти: " + FormatLastError(GetLastError());
         return res;
@@ -784,26 +1228,43 @@ MemoryScanResult ScanPrivateExecutableMemory(uint32_t pid) {
     GetNativeSystemInfo(&sysInfo);
 
     uintptr_t addr = reinterpret_cast<uintptr_t>(sysInfo.lpMinimumApplicationAddress);
-    uintptr_t maxAddr = reinterpret_cast<uintptr_t>(sysInfo.lpMaximumApplicationAddress);
+    const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(sysInfo.lpMaximumApplicationAddress);
 
     std::vector<unsigned char> headerBuf(0x1000);
+    size_t regionsVisited = 0;
 
     while (addr < maxAddr) {
+        if (regionsVisited >= kMaxMemoryRegions || res.peHeaders.size() >= kMaxPeFindings) {
+            res.truncated = true;
+            res.warnings.push_back("Сканирование исполняемой памяти остановлено по лимиту безопасности");
+            break;
+        }
+        ++regionsVisited;
+
         MEMORY_BASIC_INFORMATION mbi = {};
-        if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) {
+        if (VirtualQueryEx(process.Get(), reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) {
+            DWORD err = GetLastError();
+            if (err != ERROR_INVALID_PARAMETER) {
+                std::ostringstream oss;
+                oss << "VirtualQueryEx завершился с ошибкой по адресу 0x" << std::hex << addr
+                    << std::dec << ": " << FormatLastError(err);
+                res.warnings.push_back(oss.str());
+            }
             break;
         }
 
-        uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        size_t regionSize = mbi.RegionSize;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const size_t regionSize = mbi.RegionSize;
 
-        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && IsExecutableProtect(mbi.Protect)) {
+        if (mbi.State == MEM_COMMIT &&
+            (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED) &&
+            IsExecutableProtect(mbi.Protect)) {
             ++res.totalPrivateExecRegions;
 
             size_t toRead = std::min<size_t>(regionSize, headerBuf.size());
             SIZE_T bytesRead = 0;
             if (toRead >= sizeof(IMAGE_DOS_HEADER) &&
-                ReadProcessMemory(process, mbi.BaseAddress, headerBuf.data(), toRead, &bytesRead) &&
+                ReadProcessMemory(process.Get(), mbi.BaseAddress, headerBuf.data(), toRead, &bytesRead) &&
                 bytesRead >= sizeof(IMAGE_DOS_HEADER)) {
                 bool is64Bit = false;
                 if (HasPeHeaderInBuffer(headerBuf.data(), bytesRead, is64Bit)) {
@@ -817,6 +1278,9 @@ MemoryScanResult ScanPrivateExecutableMemory(uint32_t pid) {
             }
         }
 
+        if (regionSize == 0 || base > std::numeric_limits<uintptr_t>::max() - regionSize) {
+            break;
+        }
         uintptr_t nextAddr = base + regionSize;
         if (nextAddr <= addr) {
             break;
@@ -824,7 +1288,6 @@ MemoryScanResult ScanPrivateExecutableMemory(uint32_t pid) {
         addr = nextAddr;
     }
 
-    CloseHandle(process);
     return res;
 }
 

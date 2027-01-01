@@ -1,6 +1,8 @@
 #include "cheats_db.hpp"
+#include "win_raii.hpp"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
@@ -8,14 +10,18 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
-#include <stack>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace gmc {
@@ -28,7 +34,7 @@ namespace fs = std::filesystem;
 // Встроенная база (из предоставленной таблицы проверки на читы)
 // =========================================================================
 
-// Специфичные названия читов (высокая точность)
+// Специфичные названия читов (высокая точность, строго по границам слова)
 const std::vector<const wchar_t*> kCheatNamesStrong = {
     L"gmod esp",
     L"gmloader",
@@ -39,7 +45,6 @@ const std::vector<const wchar_t*> kCheatNamesStrong = {
     L"aoshax",
     L"bigpackets",
     L"ignitecheat",
-    L"lua menu",
     L"hehe_crasher",
     L"gmod-sdk",
     L"exloader",
@@ -50,28 +55,20 @@ const std::vector<const wchar_t*> kCheatNamesStrong = {
     L"propware",
     L"citizenhack",
     L"eohack",
-    L"scripthook",
-    L"chieftain",
     L"stylhack",
     L"gmod cheat",
     L"aqueline",
     L"mayrrx64",
     L"mayrxx",
-    L"metamorphosis",
     L"zepamgmod",
     L"nightware"
 };
 
-// Короткие/неоднозначные алиасы читов (строго по границам слова!)
+// Короткие/неоднозначные алиасы читов (строго по границам слова, только WARN)
 const std::vector<const wchar_t*> kCheatNamesShort = {
-    L"exec",
     L"aos",
     L"ignite",
     L"zxc",
-    L"reborn",
-    L"citizen",
-    L"royal",
-    L"fatal",
     L"cff"
 };
 
@@ -82,13 +79,11 @@ const std::vector<const wchar_t*> kKeywordsStrong = {
     L"hvh",
     L"injector",
     L"inject",
-    L"rage",
     L"legit",
     L"h4x",
     L"hax",
     L"urbanichka",
     L"pavetro",
-    L"vetrov",
     L"чит",
     L"аим",
     L"вх",
@@ -123,6 +118,7 @@ const std::vector<const wchar_t*> kKeywordsStrong = {
     L"vamemory",
     L"memoryjs",
     L"cheatengine",
+    L"cheat engine",
     L"аимбот",
     L"триггербот",
     L"валлхак",
@@ -136,7 +132,7 @@ const std::vector<const wchar_t*> kKeywordsStrong = {
     L"радархак"
 };
 
-// Общие/широкие ключевые слова (по границам слова; сами по себе не дают HIGH)
+// Общие/контекстные слова (строго Info-уровень, сами по себе не дают WARN/HIGH)
 const std::vector<const wchar_t*> kKeywordsGeneric = {
     L"loader",
     L"gmod",
@@ -146,22 +142,25 @@ const std::vector<const wchar_t*> kKeywordsGeneric = {
     L"wall",
     L"hook",
     L"lua",
-    L"multi",
+    L"lua menu",
     L"script",
     L"esp",
-    L"soft",
     L"urba",
-    L"launcher",
-    L"pavel",
     L"гмод",
     L"wh",
     L"луа",
     L"урба",
-    L"mod",
-    L"мод",
     L"скрипт",
     L"sdk",
-    L"database"
+    L"scripthook",
+    L"chieftain",
+    L"metamorphosis",
+    L"rage",
+    L"citizen",
+    L"reborn",
+    L"fatal",
+    L"royal",
+    L"exec"
 };
 
 struct DomainEntry {
@@ -190,7 +189,7 @@ bool IsWordChar(wchar_t ch) {
         return true;
     }
     // Кириллица (А-Я, а-я, Ё, ё)
-    if ((ch >= 0x0400 && ch <= 0x04FF)) {
+    if (ch >= 0x0400 && ch <= 0x04FF) {
         return true;
     }
     return false;
@@ -214,25 +213,90 @@ bool ContainsWordBoundary(const std::wstring& lowerText, const wchar_t* term) {
     return false;
 }
 
+bool IsAsciiOnly(const std::wstring& s) {
+    for (wchar_t ch : s) {
+        if (ch < 0x20 || ch > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsDomainLeftBoundary(const std::string& s, size_t pos) {
+    if (pos == 0) {
+        return true;
+    }
+    const unsigned char prev = static_cast<unsigned char>(s[pos - 1]);
+    return !(std::isalnum(prev) || prev == '-');
+}
+
+bool IsDomainRightBoundary(const std::string& s, size_t endPos) {
+    if (endPos >= s.size()) {
+        return true;
+    }
+    const unsigned char next = static_cast<unsigned char>(s[endPos]);
+    // Отклоняем точку сразу после TLD, чтобы exechack.cc.example.com не давал ложное срабатывание
+    if (std::isalnum(next) || next == '-' || next == '_' || next == '.') {
+        return false;
+    }
+    return true;
+}
+
+bool IsSignedLegitimateAdminTool(const std::string& cleanerHit, const SignatureInfo& sig) {
+    if (cleanerHit.empty() || !sig.IsValid()) {
+        return false;
+    }
+    auto matchAny = [&](std::initializer_list<const wchar_t*> publishers) {
+        for (const wchar_t* pub : publishers) {
+            if (IsSignerMatchingPublisher(sig.signerName, pub)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (cleanerHit == "ccleaner") {
+        return matchAny({ L"piriform", L"gen digital", L"avast" });
+    }
+    if (cleanerHit == "bleachbit") {
+        return matchAny({ L"bleachbit", L"andrew ziem" });
+    }
+    if (cleanerHit == "systeminformer") {
+        return matchAny({ L"winsider seminars", L"system informer" });
+    }
+    if (cleanerHit == "processhacker") {
+        return matchAny({ L"wj32", L"wen jia liu", L"winsider seminars" });
+    }
+    if (cleanerHit == "usbdeview") {
+        return matchAny({ L"nir sofer", L"nirsoft" });
+    }
+    if (cleanerHit == "sdelete") {
+        return matchAny({ L"microsoft" });
+    }
+    return false;
+}
+
 std::wstring QueryProcessImagePath(DWORD pid) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) {
         return {};
     }
     wchar_t buf[MAX_PATH * 4] = {};
     DWORD size = static_cast<DWORD>(std::size(buf));
     std::wstring path;
-    if (QueryFullProcessImageNameW(process, 0, buf, &size)) {
+    if (QueryFullProcessImageNameW(process.Get(), 0, buf, &size)) {
         path = NormalizePath(std::wstring(buf, size));
     }
-    CloseHandle(process);
     return path;
 }
 
 std::wstring GetWindowsDirLower() {
     wchar_t buf[MAX_PATH] = {};
-    UINT len = GetWindowsDirectoryW(buf, MAX_PATH);
-    return ToLower(NormalizePath(len > 0 ? buf : L"C:\\Windows"));
+    UINT len = GetWindowsDirectoryW(buf, static_cast<UINT>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) {
+        return L"c:\\windows";
+    }
+    return ToLower(NormalizePath(std::wstring(buf, len)));
 }
 
 std::wstring GetKnownFolderDir(REFKNOWNFOLDERID id) {
@@ -248,10 +312,10 @@ std::wstring GetKnownFolderDir(REFKNOWNFOLDERID id) {
 std::wstring GetTempDirNormalized() {
     wchar_t buf[MAX_PATH * 2] = {};
     DWORD len = GetTempPathW(static_cast<DWORD>(std::size(buf)), buf);
-    if (len == 0) {
+    if (len == 0 || len >= std::size(buf)) {
         return {};
     }
-    return NormalizePath(buf);
+    return NormalizePath(std::wstring(buf, len));
 }
 
 std::wstring GetEnvDir(const wchar_t* name) {
@@ -260,7 +324,36 @@ std::wstring GetEnvDir(const wchar_t* name) {
     if (len == 0 || len >= std::size(buf)) {
         return {};
     }
-    return NormalizePath(buf);
+    return NormalizePath(std::wstring(buf, len));
+}
+
+std::wstring StripUserProfilePrefix(const std::wstring& path, const std::wstring& userProfileDir) {
+    if (path.empty()) {
+        return {};
+    }
+    if (!userProfileDir.empty()) {
+        std::wstring prefix = userProfileDir;
+        if (prefix.back() != L'\\') {
+            prefix.push_back(L'\\');
+        }
+        if (StartsWithInsensitive(path, prefix)) {
+            return path.substr(prefix.size());
+        }
+        if (ToLower(path) == ToLower(userProfileDir)) {
+            return {};
+        }
+    }
+    // Фолбэк для любых профилей X:\Users\<имя>\...
+    if (path.size() > 9 && path[1] == L':' && path[2] == L'\\') {
+        constexpr const wchar_t* kUsersSeg = L"users\\";
+        if (_wcsnicmp(path.c_str() + 3, kUsersSeg, 6) == 0) {
+            size_t nextSlash = path.find(L'\\', 9);
+            if (nextSlash != std::wstring::npos && nextSlash + 1 < path.size()) {
+                return path.substr(nextSlash + 1);
+            }
+        }
+    }
+    return path;
 }
 
 bool IsScriptExtension(const std::wstring& extLower) {
@@ -282,6 +375,20 @@ bool IsNativeBinaryExt(const std::wstring& extLower) {
            extLower == L".scr" || extLower == L".com";
 }
 
+bool IsDisguiseCandidateExt(const std::wstring& extLower) {
+    return extLower == L".png" || extLower == L".jpg" || extLower == L".jpeg" ||
+           extLower == L".gif" || extLower == L".pdf" || extLower == L".txt" ||
+           extLower == L".dat" || extLower == L".bin" || extLower == L".tmp" ||
+           extLower == L".bak" || extLower == L".cfg" || extLower == L".log" ||
+           extLower == L".zip" || extLower == L".rar" || extLower == L".7z" ||
+           extLower == L".webp" || extLower == L".bmp" || extLower == L".mp3" ||
+           extLower == L".wav" || extLower == L".ini" || extLower == L".json" ||
+           extLower == L".xml" || extLower == L".lua" || extLower == L".py" ||
+           extLower == L".pyw" || extLower == L".ahk" || extLower == L".ah2" ||
+           extLower == L".au3" || extLower == L".js" || extLower == L".ts" ||
+           extLower == L".jar" || extLower == L".ct";
+}
+
 bool IsTargetUserExtension(const std::wstring& extLower, bool& outIsHighValueExt) {
     if (extLower == L".dll" || extLower == L".asi" || extLower == L".flt" ||
         extLower == L".pyd" || extLower == L".sys" ||
@@ -297,6 +404,14 @@ bool IsTargetUserExtension(const std::wstring& extLower, bool& outIsHighValueExt
         return true;
     }
     return false;
+}
+
+bool IsSuspiciousDownloadExtension(const std::wstring& extLower) {
+    return extLower == L".dll" || extLower == L".exe" || extLower == L".asi" ||
+           extLower == L".flt" || extLower == L".pyd" || extLower == L".sys" ||
+           extLower == L".scr" || extLower == L".com" || extLower == L".msi" ||
+           extLower == L".jar" || extLower == L".zip" || extLower == L".rar" ||
+           extLower == L".7z" || IsScriptExtension(extLower);
 }
 
 bool IsScriptInterpreterProcess(const std::wstring& exeNameLower) {
@@ -315,18 +430,135 @@ bool IsScriptInterpreterProcess(const std::wstring& exeNameLower) {
     return false;
 }
 
+std::string FormatUserFileReason(
+    const CheatMatchResult& matches,
+    const std::string& cleanerHit,
+    const NonLuaArtifactInfo& rtInfo,
+    const std::string& peMetaHint,
+    const std::wstring& locationLabel,
+    int risk,
+    bool signedLegitAdminTool
+) {
+    std::string rtTag = rtInfo.FormatTags();
+    std::string tagSuffix = rtTag.empty() ? "" : (" [" + rtTag + "]");
+    std::vector<std::string> parts;
+    bool includedCleaner = false;
+
+    if (matches.HasStrongCheat()) {
+        parts.push_back("Файл совпадает с известным читом (" + matches.FormatSummary() + ")");
+        if (rtInfo.hasCheatApiCombo && !rtInfo.traitSummary.empty()) {
+            parts.push_back("маркеры: " + rtInfo.traitSummary);
+        }
+    } else if (rtInfo.hasCheatApiCombo) {
+        parts.push_back("Обнаружены признаки не-Lua чита: " + rtInfo.traitSummary);
+        if (matches.HasAny()) {
+            parts.push_back("совпадения: " + matches.FormatSummary());
+        }
+    } else if (signedLegitAdminTool) {
+        parts.push_back("Подписанная системная утилита («" + cleanerHit + "») в " + WideToUtf8(locationLabel));
+        includedCleaner = true;
+        if (matches.HasAny()) {
+            parts.push_back(matches.FormatSummary());
+        }
+    } else if (!cleanerHit.empty()) {
+        parts.push_back("Утилита очистки/спуфер/инжектор («" + cleanerHit + "») в " + WideToUtf8(locationLabel));
+        includedCleaner = true;
+        if (matches.HasAny()) {
+            parts.push_back(matches.FormatSummary());
+        }
+    } else if (risk >= 1) {
+        parts.push_back("Подозрительное имя файла в " + WideToUtf8(locationLabel) + " (" + matches.FormatSummary() + ")");
+    } else {
+        parts.push_back("Совпадение по общим словам (" + matches.FormatSummary() + ")");
+    }
+
+    if (!cleanerHit.empty() && !includedCleaner) {
+        parts.push_back(
+            signedLegitAdminTool
+                ? ("системная утилита: «" + cleanerHit + "»")
+                : ("утилита: «" + cleanerHit + "»")
+        );
+    }
+
+    std::ostringstream oss;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) oss << " · ";
+        oss << parts[i];
+    }
+    oss << tagSuffix << peMetaHint;
+    return oss.str();
+}
+
+int HexDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string PercentDecodeUtf8(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            int hi = HexDigitValue(input[i + 1]);
+            int lo = HexDigitValue(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+std::wstring DecodeFileUriToPath(const std::string& uri) {
+    std::string pathPart = uri;
+    if (_strnicmp(pathPart.c_str(), "file://localhost/", 17) == 0) {
+        pathPart = pathPart.substr(17);
+    } else if (_strnicmp(pathPart.c_str(), "file://///", 10) == 0) {
+        pathPart = "\\\\" + pathPart.substr(10);
+    } else if (_strnicmp(pathPart.c_str(), "file:///", 8) == 0) {
+        pathPart = pathPart.substr(8);
+    } else if (_strnicmp(pathPart.c_str(), "file://", 7) == 0) {
+        pathPart = "\\\\" + pathPart.substr(7);
+    }
+    std::string decoded = PercentDecodeUtf8(pathPart);
+    std::replace(decoded.begin(), decoded.end(), '/', '\\');
+    return NormalizePath(Utf8ToWide(decoded));
+}
+
 std::string ExtractUrlHostLower(const std::string& url) {
-    size_t schemePos = url.find("://");
-    size_t start = (schemePos != std::string::npos) ? (schemePos + 3) : 0;
-    size_t end = url.find_first_of("/:?#", start);
+    size_t start = 0;
+    while (start < url.size() && std::isspace(static_cast<unsigned char>(url[start]))) {
+        ++start;
+    }
+    size_t schemePos = url.find("://", start);
+    if (schemePos != std::string::npos) {
+        start = schemePos + 3;
+    }
+    // Учитываем '\' как разделитель authority (защита от URL-спуфинга http://evil.com\...)
+    size_t end = url.find_first_of("/\\:?#", start);
     std::string authority = (end != std::string::npos) ? url.substr(start, end - start) : url.substr(start);
     size_t atPos = authority.rfind('@');
     if (atPos != std::string::npos) {
         authority = authority.substr(atPos + 1);
     }
-    size_t portPos = authority.find(':');
-    if (portPos != std::string::npos) {
-        authority = authority.substr(0, portPos);
+    if (!authority.empty() && authority.front() == '[') {
+        size_t closeBracket = authority.find(']');
+        if (closeBracket != std::string::npos) {
+            authority = authority.substr(0, closeBracket + 1);
+        }
+    } else {
+        size_t portPos = authority.find(':');
+        if (portPos != std::string::npos) {
+            authority = authority.substr(0, portPos);
+        }
+    }
+    while (!authority.empty() && authority.back() == '.') {
+        authority.pop_back();
     }
     return ToLowerAscii(authority);
 }
@@ -351,31 +583,34 @@ const DomainEntry* MatchDomainHost(const std::string& url) {
     return nullptr;
 }
 
-std::string FormatFileTimeToString(FILETIME ft) {
-    FILETIME localFt = {};
-    SYSTEMTIME st = {};
-    if (!FileTimeToLocalFileTime(&ft, &localFt) || !FileTimeToSystemTime(&localFt, &st)) {
+std::string FormatValidatedLocalTicks(uint64_t ticks) {
+    std::string s = FormatFileTimeLocal(ticks);
+    if (s.size() < 4) {
         return {};
     }
-    if (st.wYear < 2000 || st.wYear > 2100) {
+    int year = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (s[i] < '0' || s[i] > '9') {
+            return {};
+        }
+        year = year * 10 + (s[i] - '0');
+    }
+    if (year < 2000 || year > 2100) {
         return {};
     }
-    char buf[32] = {};
-    std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u",
-                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    return buf;
+    return s;
 }
 
 std::string FormatChromiumTime(int64_t chromeMicros) {
     if (chromeMicros <= 0) {
         return {};
     }
+    const uint64_t micros = static_cast<uint64_t>(chromeMicros);
+    if (micros > std::numeric_limits<uint64_t>::max() / 10ULL) {
+        return {};
+    }
     // Chromium хранит микросекунды с 1601-01-01 UTC -> FILETIME (100-нс интервалы)
-    uint64_t ticks = static_cast<uint64_t>(chromeMicros) * 10ULL;
-    FILETIME ft = {};
-    ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
-    ft.dwHighDateTime = static_cast<DWORD>((ticks >> 32) & 0xFFFFFFFFULL);
-    return FormatFileTimeToString(ft);
+    return FormatValidatedLocalTicks(micros * 10ULL);
 }
 
 std::string FormatUnixMicrosTime(int64_t unixMicros) {
@@ -383,15 +618,37 @@ std::string FormatUnixMicrosTime(int64_t unixMicros) {
         return {};
     }
     constexpr uint64_t kEpochDiffTicks = 116444736000000000ULL;
-    uint64_t ticks = kEpochDiffTicks + static_cast<uint64_t>(unixMicros) * 10ULL;
-    FILETIME ft = {};
-    ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
-    ft.dwHighDateTime = static_cast<DWORD>((ticks >> 32) & 0xFFFFFFFFULL);
-    return FormatFileTimeToString(ft);
+    const uint64_t micros = static_cast<uint64_t>(unixMicros);
+    if (micros > (std::numeric_limits<uint64_t>::max() - kEpochDiffTicks) / 10ULL) {
+        return {};
+    }
+    return FormatValidatedLocalTicks(kEpochDiffTicks + micros * 10ULL);
 }
 
-bool CopyFileSharedRead(const std::wstring& srcPath, const std::wstring& dstPath) {
-    HANDLE src = CreateFileW(
+std::wstring GenerateRandomHex(size_t numBytes) {
+    std::vector<unsigned char> rnd(numBytes, 0);
+    if (BCryptGenRandom(nullptr, rnd.data(), static_cast<ULONG>(rnd.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        // Фолбэк на монотонные часы + PID/TID при отказе CNG
+        uint64_t seed = static_cast<uint64_t>(GetCurrentProcessId()) ^
+                        (static_cast<uint64_t>(GetCurrentThreadId()) << 16) ^
+                        static_cast<uint64_t>(GetTickCount64() * 0x9E3779B97F4A7C15ULL);
+        for (size_t i = 0; i < rnd.size(); ++i) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            rnd[i] = static_cast<unsigned char>((seed >> 32) & 0xFF);
+        }
+    }
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    std::wstring out;
+    out.reserve(numBytes * 2);
+    for (unsigned char b : rnd) {
+        out.push_back(kHex[(b >> 4) & 0xF]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+bool CopyFileSharedReadNew(const std::wstring& srcPath, const std::wstring& dstPath, DWORD* outError = nullptr) {
+    UniqueHandle src(CreateFileW(
         srcPath.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -399,22 +656,23 @@ bool CopyFileSharedRead(const std::wstring& srcPath, const std::wstring& dstPath
         OPEN_EXISTING,
         FILE_FLAG_SEQUENTIAL_SCAN,
         nullptr
-    );
-    if (src == INVALID_HANDLE_VALUE) {
+    ));
+    if (!src) {
+        if (outError) *outError = GetLastError();
         return false;
     }
 
-    HANDLE dst = CreateFileW(
+    UniqueHandle dst(CreateFileW(
         dstPath.c_str(),
         GENERIC_WRITE,
         0,
         nullptr,
-        CREATE_ALWAYS,
+        CREATE_NEW,
         FILE_ATTRIBUTE_TEMPORARY,
         nullptr
-    );
-    if (dst == INVALID_HANDLE_VALUE) {
-        CloseHandle(src);
+    ));
+    if (!dst) {
+        if (outError) *outError = GetLastError();
         return false;
     }
 
@@ -422,7 +680,8 @@ bool CopyFileSharedRead(const std::wstring& srcPath, const std::wstring& dstPath
     bool ok = true;
     for (;;) {
         DWORD readBytes = 0;
-        if (!ReadFile(src, buffer.data(), static_cast<DWORD>(buffer.size()), &readBytes, nullptr)) {
+        if (!ReadFile(src.Get(), buffer.data(), static_cast<DWORD>(buffer.size()), &readBytes, nullptr)) {
+            if (outError) *outError = GetLastError();
             ok = false;
             break;
         }
@@ -430,18 +689,28 @@ bool CopyFileSharedRead(const std::wstring& srcPath, const std::wstring& dstPath
             break;
         }
         DWORD written = 0;
-        if (!WriteFile(dst, buffer.data(), readBytes, &written, nullptr) || written != readBytes) {
+        if (!WriteFile(dst.Get(), buffer.data(), readBytes, &written, nullptr) || written != readBytes) {
+            if (outError) *outError = GetLastError();
             ok = false;
             break;
         }
     }
 
-    CloseHandle(dst);
-    CloseHandle(src);
+    dst.Reset();
+    src.Reset();
     if (!ok) {
         DeleteFileW(dstPath.c_str());
     }
     return ok;
+}
+
+uint64_t GetFileSizeBytes(const std::wstring& path) {
+    std::error_code ec;
+    auto sz = fs::file_size(path, ec);
+    if (ec) {
+        return 0;
+    }
+    return static_cast<uint64_t>(sz);
 }
 
 // Динамическая обёртка над системной winsqlite3.dll (Windows 10/11)
@@ -455,8 +724,9 @@ struct WinSqliteApi {
     using FinalizeFn = int(__stdcall*)(sqlite3_stmt*);
     using ColTextFn = const unsigned char*(__stdcall*)(sqlite3_stmt*, int);
     using ColInt64Fn = int64_t(__stdcall*)(sqlite3_stmt*, int);
+    using ErrMsgFn = const char*(__stdcall*)(sqlite3*);
 
-    HMODULE dll = nullptr;
+    ScopedLibrary dll;
     OpenV2Fn open_v2 = nullptr;
     CloseV2Fn close_v2 = nullptr;
     PrepareV2Fn prepare_v2 = nullptr;
@@ -464,36 +734,45 @@ struct WinSqliteApi {
     FinalizeFn finalize = nullptr;
     ColTextFn column_text = nullptr;
     ColInt64Fn column_int64 = nullptr;
+    ErrMsgFn errmsg = nullptr;
     bool loaded = false;
 
     static constexpr int kOpenReadOnly = 0x00000001;
     static constexpr int kSqlOk = 0;
     static constexpr int kSqlRow = 100;
+    static constexpr int kSqlDone = 101;
+
+    WinSqliteApi() = default;
+    ~WinSqliteApi() = default;
+    WinSqliteApi(const WinSqliteApi&) = delete;
+    WinSqliteApi& operator=(const WinSqliteApi&) = delete;
+    WinSqliteApi(WinSqliteApi&&) = default;
+    WinSqliteApi& operator=(WinSqliteApi&&) = default;
 
     bool Init() {
-        dll = LoadLibraryW(L"winsqlite3.dll");
+        dll.Reset(LoadSystemDll(L"winsqlite3.dll"));
         if (!dll) {
             return false;
         }
-        open_v2 = reinterpret_cast<OpenV2Fn>(GetProcAddress(dll, "sqlite3_open_v2"));
-        close_v2 = reinterpret_cast<CloseV2Fn>(GetProcAddress(dll, "sqlite3_close_v2"));
-        prepare_v2 = reinterpret_cast<PrepareV2Fn>(GetProcAddress(dll, "sqlite3_prepare_v2"));
-        step = reinterpret_cast<StepFn>(GetProcAddress(dll, "sqlite3_step"));
-        finalize = reinterpret_cast<FinalizeFn>(GetProcAddress(dll, "sqlite3_finalize"));
-        column_text = reinterpret_cast<ColTextFn>(GetProcAddress(dll, "sqlite3_column_text"));
-        column_int64 = reinterpret_cast<ColInt64Fn>(GetProcAddress(dll, "sqlite3_column_int64"));
+        open_v2 = reinterpret_cast<OpenV2Fn>(GetProcAddress(dll.Get(), "sqlite3_open_v2"));
+        close_v2 = reinterpret_cast<CloseV2Fn>(GetProcAddress(dll.Get(), "sqlite3_close_v2"));
+        prepare_v2 = reinterpret_cast<PrepareV2Fn>(GetProcAddress(dll.Get(), "sqlite3_prepare_v2"));
+        step = reinterpret_cast<StepFn>(GetProcAddress(dll.Get(), "sqlite3_step"));
+        finalize = reinterpret_cast<FinalizeFn>(GetProcAddress(dll.Get(), "sqlite3_finalize"));
+        column_text = reinterpret_cast<ColTextFn>(GetProcAddress(dll.Get(), "sqlite3_column_text"));
+        column_int64 = reinterpret_cast<ColInt64Fn>(GetProcAddress(dll.Get(), "sqlite3_column_int64"));
+        errmsg = reinterpret_cast<ErrMsgFn>(GetProcAddress(dll.Get(), "sqlite3_errmsg"));
         loaded = open_v2 && close_v2 && prepare_v2 && step && finalize && column_text && column_int64;
         if (!loaded) {
-            FreeLibrary(dll);
-            dll = nullptr;
+            dll.Reset();
         }
         return loaded;
     }
 
-    ~WinSqliteApi() {
-        if (dll) {
-            FreeLibrary(dll);
-        }
+    std::string LastErrorText(sqlite3* db) const {
+        if (!errmsg || !db) return {};
+        const char* msg = errmsg(db);
+        return msg ? std::string(msg) : std::string{};
     }
 };
 
@@ -537,20 +816,32 @@ void RecordBrowserUrl(
 }
 
 void ScanDbViaRawBytes(
-    const std::wstring& tempDbPath,
+    const std::wstring& filePath,
     const std::wstring& browserName,
     const std::wstring& profileName,
     std::map<std::string, AggregatedHit>& agg
 ) {
-    std::ifstream file(tempDbPath, std::ios::binary);
+    if (filePath.empty() || !FileExists(filePath)) {
+        return;
+    }
+    std::ifstream file(filePath, std::ios::binary);
     if (!file.is_open()) {
         return;
     }
+
+    size_t maxDomLen = 0;
+    for (const auto& entry : kCheatDomains) {
+        maxDomLen = std::max(maxDomLen, std::strlen(entry.domain));
+    }
+    const size_t tailKeep = std::max<size_t>(maxDomLen + 4, 64);
+
     std::string data;
     std::vector<char> chunk(128 * 1024);
     std::string tail;
     while (file.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || file.gcount() > 0) {
-        size_t n = static_cast<size_t>(file.gcount());
+        const size_t n = static_cast<size_t>(file.gcount());
+        const bool isLastChunk = (n < chunk.size()) || (file.peek() == std::char_traits<char>::eof());
+        const size_t tailLen = tail.size();
         data = tail;
         data.append(chunk.data(), n);
         std::string lower = ToLowerAscii(data);
@@ -558,10 +849,13 @@ void ScanDbViaRawBytes(
             std::string dom(entry.domain);
             size_t pos = 0;
             while ((pos = lower.find(dom, pos)) != std::string::npos) {
-                bool leftOk = (pos == 0) || !(std::isalnum(static_cast<unsigned char>(lower[pos - 1])) || lower[pos - 1] == '-');
-                size_t endPos = pos + dom.size();
-                bool rightOk = (endPos >= lower.size()) || !(std::isalnum(static_cast<unsigned char>(lower[endPos])) || lower[endPos] == '-');
-                if (leftOk && rightOk) {
+                const size_t endPos = pos + dom.size();
+                // endPos < tailLen: уже проверено в прошлом чанке;
+                // endPos == data.size() при !isLastChunk: откладываем до следующего чанка для проверки правой границы
+                if (endPos >= tailLen &&
+                    (isLastChunk || endPos < data.size()) &&
+                    IsDomainLeftBoundary(lower, pos) &&
+                    IsDomainRightBoundary(lower, endPos)) {
                     std::string key = WideToUtf8(browserName) + "|" + WideToUtf8(profileName) + "|" + dom;
                     auto& item = agg[key];
                     if (item.count == 0) {
@@ -572,13 +866,122 @@ void ScanDbViaRawBytes(
                         item.sampleUrl = dom;
                     }
                     ++item.count;
-                    break;
                 }
-                pos += 1;
+                pos += dom.size();
             }
         }
-        tail = data.size() > 64 ? data.substr(data.size() - 64) : data;
+        tail = data.size() > tailKeep ? data.substr(data.size() - tailKeep) : data;
     }
+}
+
+void EvaluateAndAppendDownload(
+    const std::wstring& browserName,
+    const std::wstring& profileName,
+    const std::wstring& targetPath,
+    const std::string& displayUrl,
+    const std::vector<std::string>& allCandidateUrls,
+    const std::string& formattedTime,
+    std::vector<BrowserDownloadFinding>& outDownloads
+) {
+    std::wstring fileName = !targetPath.empty() ? fs::path(targetPath).filename().wstring() : L"";
+    std::wstring stem = !fileName.empty() ? fs::path(fileName).stem().wstring() : L"";
+    std::wstring ext = !fileName.empty() ? ToLower(fs::path(fileName).extension().wstring()) : L"";
+
+    const DomainEntry* dom = nullptr;
+    std::string matchedUrl = displayUrl;
+    for (const auto& candidate : allCandidateUrls) {
+        if (candidate.empty()) continue;
+        const DomainEntry* d = MatchDomainHost(candidate);
+        if (d) {
+            if (!dom || (dom->isGeneralSite && !d->isGeneralSite)) {
+                dom = d;
+                matchedUrl = candidate;
+            }
+            if (!dom->isGeneralSite) {
+                break;
+            }
+        }
+    }
+
+    CheatMatchResult m = MatchCheatIndicators(stem);
+    std::string cleanerHit = MatchCleanerOrSpoofer(stem);
+    const bool isSuspExt = IsSuspiciousDownloadExtension(ext);
+
+    const bool interesting = (dom != nullptr) ||
+                             m.HasStrongCheat() ||
+                             !m.strongKeywords.empty() ||
+                             !m.shortNames.empty() ||
+                             !cleanerHit.empty() ||
+                             m.genericKeywords.size() >= 2;
+    if (!interesting) {
+        return;
+    }
+    // На общем сайте (playground.ru) пропускаем безобидные не-исполняемые файлы без чит-сигналов
+    if (dom && dom->isGeneralSite && !isSuspExt && !m.HasStrongSignal() && cleanerHit.empty()) {
+        return;
+    }
+
+    const bool deleted = !targetPath.empty() && !FileExists(targetPath);
+    bool signedLegitAdmin = false;
+    if (!cleanerHit.empty() && !deleted && IsNativeBinaryExt(ext)) {
+        SignatureInfo sig = VerifyFileSignature(targetPath);
+        signedLegitAdmin = IsSignedLegitimateAdminTool(cleanerHit, sig);
+    }
+
+    int risk = 0;
+    if (m.HasStrongCheat() || (dom && !dom->isGeneralSite && isSuspExt)) {
+        risk = 2; // HIGH
+    } else if ((dom && !dom->isGeneralSite) || !m.strongKeywords.empty() || !m.shortNames.empty()) {
+        risk = (deleted && !m.strongKeywords.empty() && isSuspExt) ? 2 : 1;
+    } else if (!cleanerHit.empty()) {
+        risk = signedLegitAdmin ? 0 : 1;
+    } else {
+        risk = 0; // общие слова остаются на уровне Info
+    }
+
+    BrowserDownloadFinding df;
+    df.browserName = browserName;
+    df.profileName = profileName;
+    df.targetPath = targetPath;
+    df.fileName = fileName.empty() ? Utf8ToWide(matchedUrl) : fileName;
+    df.tabUrl = matchedUrl.size() > 180 ? (matchedUrl.substr(0, 180) + "...") : matchedUrl;
+    if (dom) {
+        df.matchedDomain = dom->domain;
+        df.isGeneralSite = dom->isGeneralSite;
+    }
+    df.startTime = formattedTime;
+    df.fileDeleted = deleted;
+    df.riskLevel = risk;
+
+    std::ostringstream reason;
+    reason << "Загрузка (" << WideToUtf8(browserName) << ")";
+    if (dom) {
+        reason << " с " << dom->domain;
+    }
+    if (!cleanerHit.empty()) {
+        reason << (signedLegitAdmin ? " · системная утилита («" : " · утилита/спуфер/инжектор («")
+               << cleanerHit << "»)";
+    }
+    if (deleted) {
+        reason << " · УДАЛЁН С ДИСКА";
+    }
+    if (m.HasAny()) {
+        reason << " · " << m.FormatSummary();
+    }
+    df.reason = reason.str();
+    outDownloads.push_back(std::move(df));
+}
+
+bool HasOtherProfileArtifacts(const std::wstring& profileDir, bool isFirefox) {
+    if (isFirefox) {
+        return GetFileSizeBytes(profileDir + L"\\cookies.sqlite") > 32 * 1024 ||
+               FileExists(profileDir + L"\\logins.json") ||
+               GetFileSizeBytes(profileDir + L"\\favicons.sqlite") > 64 * 1024;
+    }
+    return GetFileSizeBytes(profileDir + L"\\Cookies") > 16 * 1024 ||
+           GetFileSizeBytes(profileDir + L"\\Network\\Cookies") > 16 * 1024 ||
+           FileExists(profileDir + L"\\Bookmarks") ||
+           GetFileSizeBytes(profileDir + L"\\Login Data") > 16 * 1024;
 }
 
 void ScanSingleHistoryDb(
@@ -587,10 +990,10 @@ void ScanSingleHistoryDb(
     const std::wstring& browserName,
     const std::wstring& profileName,
     bool isFirefox,
-    size_t tempCounter,
     std::map<std::string, AggregatedHit>& agg,
     std::vector<BrowserDownloadFinding>& outDownloads,
-    std::vector<std::string>& warnings
+    std::vector<std::string>& warnings,
+    std::vector<std::string>& clearedProfiles
 ) {
     if (!FileExists(dbPath)) {
         return;
@@ -598,51 +1001,108 @@ void ScanSingleHistoryDb(
 
     std::wstring tempDir = GetTempDirNormalized();
     if (tempDir.empty()) {
+        warnings.push_back("Не удалось определить папку Temp для копирования истории " +
+                           WideToUtf8(browserName) + " (" + WideToUtf8(profileName) + ").");
         return;
     }
-    std::wstring tempDb = tempDir + L"\\gmc_tmp_hist_" + std::to_wstring(GetCurrentProcessId()) +
-                          L"_" + std::to_wstring(tempCounter) + L".db";
+
+    std::wstring tempDb;
+    bool copied = false;
+    DWORD copyErr = 0;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        std::wstring candidate = tempDir + L"\\gmc_tmp_hist_" + GenerateRandomHex(16) + L".db";
+        copyErr = 0;
+        if (CopyFileSharedReadNew(dbPath, candidate, &copyErr)) {
+            tempDb = std::move(candidate);
+            copied = true;
+            break;
+        }
+        if (copyErr != ERROR_FILE_EXISTS && copyErr != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+    }
+    if (!copied) {
+        warnings.push_back("Не удалось скопировать историю " + WideToUtf8(browserName) + " (" +
+                           WideToUtf8(profileName) + "), код " + std::to_string(copyErr));
+        return;
+    }
+
     std::wstring tempWal = tempDb + L"-wal";
     std::wstring tempShm = tempDb + L"-shm";
+    std::wstring tempJournal = tempDb + L"-journal";
 
-    struct TempCleanup {
-        std::wstring a, b, c;
-        ~TempCleanup() {
-            if (!a.empty()) DeleteFileW(a.c_str());
-            if (!b.empty()) DeleteFileW(b.c_str());
-            if (!c.empty()) DeleteFileW(c.c_str());
-        }
-    } cleanup{ tempDb, tempWal, tempShm };
+    auto cleanupGuard = MakeScopeExit([&]() {
+        DeleteFileW(tempDb.c_str());
+        DeleteFileW(tempWal.c_str());
+        DeleteFileW(tempShm.c_str());
+        DeleteFileW(tempJournal.c_str());
+    });
 
-    if (!CopyFileSharedRead(dbPath, tempDb)) {
-        warnings.push_back("Не удалось прочитать историю " + WideToUtf8(browserName) + " (" + WideToUtf8(profileName) + ")");
-        return;
-    }
-    // Если есть свежий WAL-журнал (открытый браузер), копируем и его
+    bool hasWalCopy = false;
     if (FileExists(dbPath + L"-wal")) {
-        CopyFileSharedRead(dbPath + L"-wal", tempWal);
+        DWORD walErr = 0;
+        if (CopyFileSharedReadNew(dbPath + L"-wal", tempWal, &walErr)) {
+            hasWalCopy = true;
+        } else {
+            warnings.push_back("Не удалось скопировать WAL-журнал " + WideToUtf8(browserName) + " (" +
+                               WideToUtf8(profileName) + "), код " + std::to_string(walErr));
+        }
     }
+
+    bool hasJournalCopy = false;
+    if (FileExists(dbPath + L"-journal")) {
+        DWORD jErr = 0;
+        if (CopyFileSharedReadNew(dbPath + L"-journal", tempJournal, &jErr)) {
+            hasJournalCopy = true;
+        } else {
+            warnings.push_back("Не удалось скопировать journal-файл " + WideToUtf8(browserName) + " (" +
+                               WideToUtf8(profileName) + "), код " + std::to_string(jErr));
+        }
+    }
+
+    auto runRawFallback = [&]() {
+        ScanDbViaRawBytes(tempDb, browserName, profileName, agg);
+        if (hasWalCopy) {
+            ScanDbViaRawBytes(tempWal, browserName, profileName, agg);
+        }
+        if (hasJournalCopy) {
+            ScanDbViaRawBytes(tempJournal, browserName, profileName, agg);
+        }
+    };
 
     if (!sqlite.loaded) {
-        ScanDbViaRawBytes(tempDb, browserName, profileName, agg);
+        runRawFallback();
         return;
     }
 
     WinSqliteApi::sqlite3* db = nullptr;
     std::string tempDbUtf8 = WideToUtf8(tempDb);
-    if (sqlite.open_v2(tempDbUtf8.c_str(), &db, WinSqliteApi::kOpenReadOnly, nullptr) != WinSqliteApi::kSqlOk || !db) {
+    int openRc = sqlite.open_v2(tempDbUtf8.c_str(), &db, WinSqliteApi::kOpenReadOnly, nullptr);
+    if (openRc != WinSqliteApi::kSqlOk || !db) {
+        std::string errText = sqlite.LastErrorText(db);
         if (db) sqlite.close_v2(db);
-        ScanDbViaRawBytes(tempDb, browserName, profileName, agg);
+        warnings.push_back("SQLite не открыл историю " + WideToUtf8(browserName) + " (" +
+                           WideToUtf8(profileName) + "): код " + std::to_string(openRc) +
+                           (errText.empty() ? "" : (" (" + errText + ")")) + " — использован raw-поиск.");
+        runRawFallback();
         return;
     }
+    auto dbGuard = MakeScopeExit([&]() {
+        sqlite.close_v2(db);
+    });
 
+    const std::wstring profileDir = fs::path(dbPath).parent_path().wstring();
+    const std::wstring profileLower = ToLower(profileName);
+    const uint64_t dbSizeBytes = GetFileSizeBytes(dbPath);
     const char* query = isFirefox
         ? "SELECT url, COALESCE(last_visit_date, 0) FROM moz_places"
         : "SELECT url, COALESCE(last_visit_time, 0) FROM urls";
 
     WinSqliteApi::sqlite3_stmt* stmt = nullptr;
-    if (sqlite.prepare_v2(db, query, -1, &stmt, nullptr) == WinSqliteApi::kSqlOk && stmt) {
-        while (sqlite.step(stmt) == WinSqliteApi::kSqlRow) {
+    int prepRc = sqlite.prepare_v2(db, query, -1, &stmt, nullptr);
+    if (prepRc == WinSqliteApi::kSqlOk && stmt) {
+        int stepRc = WinSqliteApi::kSqlDone;
+        while ((stepRc = sqlite.step(stmt)) == WinSqliteApi::kSqlRow) {
             const unsigned char* rawUrl = sqlite.column_text(stmt, 0);
             if (!rawUrl) {
                 continue;
@@ -650,34 +1110,75 @@ void ScanSingleHistoryDb(
             int64_t visitTime = sqlite.column_int64(stmt, 1);
             RecordBrowserUrl(agg, browserName, profileName, reinterpret_cast<const char*>(rawUrl), visitTime, isFirefox);
         }
+        if (stepRc != WinSqliteApi::kSqlDone) {
+            warnings.push_back("Ошибка чтения истории " + WideToUtf8(browserName) + " (" +
+                               WideToUtf8(profileName) + "): " + sqlite.LastErrorText(db) + " — дополнено raw-поиском.");
+            runRawFallback();
+        }
         sqlite.finalize(stmt);
+    } else {
+        warnings.push_back("Не удалось подготовить запрос истории " + WideToUtf8(browserName) + " (" +
+                           WideToUtf8(profileName) + "): " + sqlite.LastErrorText(db) + " — использован raw-поиск.");
+        runRawFallback();
     }
 
-    // Таблица downloads в Chromium (показывает скачанные файлы, даже если их переименовали или удалили)
-    if (!isFirefox) {
-        // Проверка на очистку истории (если в профиле <= 5 URL)
+    // Проверка на возможную очистку истории (контекстная: не шумим на пустые новые/системные профили)
+    const bool skipClearedCheck = (!isFirefox && (profileLower == L"system profile" || profileLower == L"guest profile"));
+    if (!skipClearedCheck) {
+        const char* cntQuery = isFirefox ? "SELECT COUNT(*) FROM moz_places" : "SELECT COUNT(*) FROM urls";
         WinSqliteApi::sqlite3_stmt* cntStmt = nullptr;
-        if (sqlite.prepare_v2(db, "SELECT COUNT(*) FROM urls", -1, &cntStmt, nullptr) == WinSqliteApi::kSqlOk && cntStmt) {
+        if (sqlite.prepare_v2(db, cntQuery, -1, &cntStmt, nullptr) == WinSqliteApi::kSqlOk && cntStmt) {
             if (sqlite.step(cntStmt) == WinSqliteApi::kSqlRow) {
                 int64_t urlCount = sqlite.column_int64(cntStmt, 0);
-                if (urlCount <= 5) {
-                    warnings.push_back("Подозрительно мало записей истории в " + WideToUtf8(browserName) +
-                                       " / " + WideToUtf8(profileName) + " (" + std::to_string(urlCount) +
-                                       ") — возможна очистка перед проверкой.");
+                bool hasBookmarks = false;
+                if (isFirefox) {
+                    WinSqliteApi::sqlite3_stmt* bmStmt = nullptr;
+                    if (sqlite.prepare_v2(db, "SELECT COUNT(*) FROM moz_bookmarks WHERE type = 1", -1, &bmStmt, nullptr) == WinSqliteApi::kSqlOk && bmStmt) {
+                        if (sqlite.step(bmStmt) == WinSqliteApi::kSqlRow) {
+                            hasBookmarks = sqlite.column_int64(bmStmt, 0) > 0;
+                        }
+                        sqlite.finalize(bmStmt);
+                    }
+                }
+                const bool contextual = (dbSizeBytes > 64 * 1024) || hasBookmarks || HasOtherProfileArtifacts(profileDir, isFirefox);
+                if (urlCount <= 5 && contextual) {
+                    std::string label = WideToUtf8(browserName) + " / " + WideToUtf8(profileName) +
+                                        " (" + std::to_string(urlCount) + ")";
+                    clearedProfiles.push_back(label);
+                    warnings.push_back("Подозрительно мало записей истории в " + label +
+                                       " при наличии артефактов профиля/размера БД — возможна очистка перед проверкой.");
                 }
             }
             sqlite.finalize(cntStmt);
         }
+    }
+
+    // Загрузки Chromium + downloads_url_chains
+    if (!isFirefox) {
+        std::unordered_map<int64_t, std::vector<std::string>> urlChains;
+        WinSqliteApi::sqlite3_stmt* chainStmt = nullptr;
+        if (sqlite.prepare_v2(db, "SELECT id, COALESCE(url, '') FROM downloads_url_chains", -1, &chainStmt, nullptr) == WinSqliteApi::kSqlOk && chainStmt) {
+            while (sqlite.step(chainStmt) == WinSqliteApi::kSqlRow) {
+                int64_t dlId = sqlite.column_int64(chainStmt, 0);
+                const unsigned char* rawUrl = sqlite.column_text(chainStmt, 1);
+                if (rawUrl && *rawUrl) {
+                    urlChains[dlId].emplace_back(reinterpret_cast<const char*>(rawUrl));
+                }
+            }
+            sqlite.finalize(chainStmt);
+        }
 
         const char* dlQuery =
-            "SELECT COALESCE(target_path, ''), COALESCE(tab_url, ''), COALESCE(start_time, 0), COALESCE(current_path, '') FROM downloads";
+            "SELECT id, COALESCE(target_path, ''), COALESCE(tab_url, ''), COALESCE(start_time, 0), COALESCE(current_path, '') FROM downloads";
         WinSqliteApi::sqlite3_stmt* dlStmt = nullptr;
         if (sqlite.prepare_v2(db, dlQuery, -1, &dlStmt, nullptr) == WinSqliteApi::kSqlOk && dlStmt) {
-            while (sqlite.step(dlStmt) == WinSqliteApi::kSqlRow) {
-                const unsigned char* rawTarget = sqlite.column_text(dlStmt, 0);
-                const unsigned char* rawTabUrl = sqlite.column_text(dlStmt, 1);
-                int64_t startTime = sqlite.column_int64(dlStmt, 2);
-                const unsigned char* rawCurrent = sqlite.column_text(dlStmt, 3);
+            int stepRc = WinSqliteApi::kSqlDone;
+            while ((stepRc = sqlite.step(dlStmt)) == WinSqliteApi::kSqlRow) {
+                int64_t dlId = sqlite.column_int64(dlStmt, 0);
+                const unsigned char* rawTarget = sqlite.column_text(dlStmt, 1);
+                const unsigned char* rawTabUrl = sqlite.column_text(dlStmt, 2);
+                int64_t startTime = sqlite.column_int64(dlStmt, 3);
+                const unsigned char* rawCurrent = sqlite.column_text(dlStmt, 4);
 
                 std::string targetUtf8 = rawTarget ? reinterpret_cast<const char*>(rawTarget) : "";
                 if (targetUtf8.empty() && rawCurrent) {
@@ -685,75 +1186,35 @@ void ScanSingleHistoryDb(
                 }
                 std::string tabUrl = rawTabUrl ? reinterpret_cast<const char*>(rawTabUrl) : "";
 
-                std::wstring targetPath = NormalizePath(Utf8ToWide(targetUtf8));
-                std::wstring fileName = !targetPath.empty() ? fs::path(targetPath).filename().wstring() : L"";
-                std::wstring stem = !fileName.empty() ? fs::path(fileName).stem().wstring() : L"";
-                std::wstring ext = !fileName.empty() ? ToLower(fs::path(fileName).extension().wstring()) : L"";
-
-                const DomainEntry* dom = MatchDomainHost(tabUrl);
-                CheatMatchResult m = MatchCheatIndicators(stem);
-
-                bool isSuspExt = (ext == L".dll" || ext == L".exe" || ext == L".asi" || ext == L".flt" ||
-                                  ext == L".pyd" || ext == L".sys" || ext == L".scr" || ext == L".msi" ||
-                                  ext == L".jar" || ext == L".zip" || ext == L".rar" || ext == L".7z" ||
-                                  IsScriptExtension(ext));
-
-                bool interesting = (dom != nullptr) ||
-                                   m.HasStrongCheat() ||
-                                   !m.strongKeywords.empty() ||
-                                   !m.shortNames.empty() ||
-                                   m.genericKeywords.size() >= 2;
-                if (!interesting) {
-                    continue;
-                }
-                // На общем сайте (playground.ru) пропускаем безобидные картинки/не-архивы без чит-слов
-                if (dom && dom->isGeneralSite && !isSuspExt && !m.HasStrongSignal()) {
-                    continue;
+                std::vector<std::string> candidateUrls;
+                candidateUrls.push_back(tabUrl);
+                auto itChain = urlChains.find(dlId);
+                if (itChain != urlChains.end()) {
+                    for (const auto& u : itChain->second) {
+                        candidateUrls.push_back(u);
+                    }
                 }
 
-                bool deleted = !targetPath.empty() && !FileExists(targetPath);
-                int risk = 0;
-                if (m.HasStrongCheat() || (dom && !dom->isGeneralSite && isSuspExt)) {
-                    risk = 2; // HIGH
-                } else if ((dom && !dom->isGeneralSite) || !m.strongKeywords.empty() || !m.shortNames.empty()) {
-                    risk = (deleted && !m.strongKeywords.empty() && isSuspExt) ? 2 : 1; // WARN/HIGH
-                } else {
-                    risk = (deleted && isSuspExt && m.genericKeywords.size() >= 2) ? 1 : 0; // INFO/WARN
-                }
-
-                BrowserDownloadFinding df;
-                df.browserName = browserName;
-                df.profileName = profileName;
-                df.targetPath = targetPath;
-                df.fileName = fileName.empty() ? Utf8ToWide(tabUrl) : fileName;
-                df.tabUrl = tabUrl.size() > 180 ? (tabUrl.substr(0, 180) + "...") : tabUrl;
-                if (dom) {
-                    df.matchedDomain = dom->domain;
-                    df.isGeneralSite = dom->isGeneralSite;
-                }
-                df.startTime = FormatChromiumTime(startTime);
-                df.fileDeleted = deleted;
-                df.riskLevel = risk;
-
-                std::ostringstream reason;
-                reason << "Скачанный файл (" << WideToUtf8(browserName) << ")";
-                if (dom) {
-                    reason << " с " << dom->domain;
-                }
-                if (deleted) {
-                    reason << " · УДАЛЁН С ДИСКА";
-                }
-                if (m.HasAny()) {
-                    reason << " · " << m.FormatSummary();
-                }
-                df.reason = reason.str();
-                outDownloads.push_back(std::move(df));
+                std::wstring targetPath = targetUtf8.empty() ? L"" : NormalizePath(Utf8ToWide(targetUtf8));
+                EvaluateAndAppendDownload(
+                    browserName,
+                    profileName,
+                    targetPath,
+                    tabUrl,
+                    candidateUrls,
+                    FormatChromiumTime(startTime),
+                    outDownloads
+                );
+            }
+            if (stepRc != WinSqliteApi::kSqlDone) {
+                warnings.push_back("Ошибка чтения загрузок " + WideToUtf8(browserName) + " (" +
+                                   WideToUtf8(profileName) + "): " + sqlite.LastErrorText(db));
             }
             sqlite.finalize(dlStmt);
         }
     }
 
-    // Firefox downloads (moz_annos: downloads/destinationFileURI)
+    // Загрузки Firefox (moz_annos: downloads/destinationFileURI) с percent-декодированием file:/// URI
     if (isFirefox) {
         const char* ffDlQuery =
             "SELECT COALESCE(a.content, ''), COALESCE(p.url, ''), COALESCE(a.dateAdded, 0) "
@@ -763,49 +1224,55 @@ void ScanSingleHistoryDb(
             "WHERE t.name = 'downloads/destinationFileURI'";
         WinSqliteApi::sqlite3_stmt* ffStmt = nullptr;
         if (sqlite.prepare_v2(db, ffDlQuery, -1, &ffStmt, nullptr) == WinSqliteApi::kSqlOk && ffStmt) {
-            while (sqlite.step(ffStmt) == WinSqliteApi::kSqlRow) {
+            int stepRc = WinSqliteApi::kSqlDone;
+            while ((stepRc = sqlite.step(ffStmt)) == WinSqliteApi::kSqlRow) {
                 const unsigned char* rawUri = sqlite.column_text(ffStmt, 0);
                 const unsigned char* rawUrl = sqlite.column_text(ffStmt, 1);
                 int64_t dateAdded = sqlite.column_int64(ffStmt, 2);
+
                 std::string uri = rawUri ? reinterpret_cast<const char*>(rawUri) : "";
                 std::string tabUrl = rawUrl ? reinterpret_cast<const char*>(rawUrl) : "";
-                if (uri.rfind("file:///", 0) == 0) uri = uri.substr(8);
-                std::wstring targetPath = NormalizePath(Utf8ToWide(uri));
-                std::wstring fileName = fs::path(targetPath).filename().wstring();
-                std::wstring stem = fs::path(fileName).stem().wstring();
-                const DomainEntry* dom = MatchDomainHost(tabUrl);
-                CheatMatchResult m = MatchCheatIndicators(stem);
-                if (!dom && !m.HasStrongCheat() && m.strongKeywords.empty() && m.shortNames.empty() && m.genericKeywords.size() < 2) {
-                    continue;
-                }
-                bool deleted = !targetPath.empty() && !FileExists(targetPath);
-                BrowserDownloadFinding df;
-                df.browserName = browserName;
-                df.profileName = profileName;
-                df.targetPath = targetPath;
-                df.fileName = fileName;
-                df.tabUrl = tabUrl.size() > 180 ? (tabUrl.substr(0, 180) + "...") : tabUrl;
-                if (dom) {
-                    df.matchedDomain = dom->domain;
-                    df.isGeneralSite = dom->isGeneralSite;
-                }
-                df.startTime = FormatUnixMicrosTime(dateAdded);
-                df.fileDeleted = deleted;
-                df.riskLevel = (m.HasStrongCheat() || (dom && !dom->isGeneralSite)) ? 2 : 1;
-                df.reason = "Загрузка (" + WideToUtf8(browserName) + ")" +
-                            (dom ? (" с " + std::string(dom->domain)) : "") +
-                            (deleted ? " · УДАЛЁН С ДИСКА" : "") +
-                            (m.HasAny() ? (" · " + m.FormatSummary()) : "");
-                outDownloads.push_back(std::move(df));
+                std::wstring targetPath = uri.empty() ? L"" : DecodeFileUriToPath(uri);
+
+                EvaluateAndAppendDownload(
+                    browserName,
+                    profileName,
+                    targetPath,
+                    tabUrl,
+                    { tabUrl },
+                    FormatUnixMicrosTime(dateAdded),
+                    outDownloads
+                );
+            }
+            if (stepRc != WinSqliteApi::kSqlDone) {
+                warnings.push_back("Ошибка чтения загрузок " + WideToUtf8(browserName) + " (" +
+                                   WideToUtf8(profileName) + "): " + sqlite.LastErrorText(db));
             }
             sqlite.finalize(ffStmt);
         }
     }
-
-    sqlite.close_v2(db);
 }
 
 } // namespace
+
+void CheatMatchResult::Deduplicate() {
+    auto dedup = [](std::vector<std::wstring>& vec) {
+        std::unordered_set<std::wstring> seen;
+        std::vector<std::wstring> out;
+        out.reserve(vec.size());
+        for (auto& s : vec) {
+            std::wstring key = ToLower(s);
+            if (seen.insert(std::move(key)).second) {
+                out.push_back(std::move(s));
+            }
+        }
+        vec.swap(out);
+    };
+    dedup(strongNames);
+    dedup(shortNames);
+    dedup(strongKeywords);
+    dedup(genericKeywords);
+}
 
 std::string CheatMatchResult::FormatSummary() const {
     std::ostringstream oss;
@@ -827,6 +1294,43 @@ std::string CheatMatchResult::FormatSummary() const {
     return oss.str();
 }
 
+std::vector<std::string> GetStrongMemoryCheatStrings() {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    auto add = [&](const std::string& raw) {
+        std::string low = ToLowerAscii(raw);
+        if (low.size() >= 5 && seen.insert(low).second) {
+            out.push_back(std::move(low));
+        }
+    };
+
+    for (const wchar_t* name : kCheatNamesStrong) {
+        std::wstring ws(name);
+        if (ws == L"gmod esp" || ws == L"gmod cheat" || ws == L"gmod-sdk") {
+            continue;
+        }
+        if (IsAsciiOnly(ws)) {
+            add(WideToUtf8(ws));
+        }
+    }
+    for (const auto& dom : kCheatDomains) {
+        if (!dom.isGeneralSite) {
+            add(dom.domain);
+        }
+    }
+    // Высокоточные маркеры не-Lua читов и оффсетов (без шумных imgui.net / memory.dll / aimbot / wallhack)
+    static const char* const kExtraMemMarkers[] = {
+        "pymem", "vamemory", "memoryjs",
+        "dwlocalplayer", "dwentitylist",
+        "triggerbot", "colorbot", "pixelbot",
+        "silentaim", "norecoil", "antiaim", "spinbot"
+    };
+    for (const char* marker : kExtraMemMarkers) {
+        add(marker);
+    }
+    return out;
+}
+
 CheatMatchResult MatchCheatIndicators(const std::wstring& text) {
     CheatMatchResult res;
     if (text.empty()) {
@@ -835,7 +1339,7 @@ CheatMatchResult MatchCheatIndicators(const std::wstring& text) {
     std::wstring lower = ToLower(text);
 
     for (const wchar_t* name : kCheatNamesStrong) {
-        if (lower.find(name) != std::wstring::npos) {
+        if (ContainsWordBoundary(lower, name)) {
             res.strongNames.emplace_back(name);
         }
     }
@@ -850,10 +1354,22 @@ CheatMatchResult MatchCheatIndicators(const std::wstring& text) {
         }
     }
     for (const wchar_t* kw : kKeywordsGeneric) {
-        if (ContainsWordBoundary(lower, kw)) {
+        if (!ContainsWordBoundary(lower, kw)) {
+            continue;
+        }
+        // Не дублируем общее слово, если оно уже входит в сработавшее точное имя чита (например visuals reborn -> reborn)
+        bool coveredByStrong = false;
+        for (const auto& sn : res.strongNames) {
+            if (ContainsWordBoundary(sn, kw)) {
+                coveredByStrong = true;
+                break;
+            }
+        }
+        if (!coveredByStrong) {
             res.genericKeywords.emplace_back(kw);
         }
     }
+    res.Deduplicate();
     return res;
 }
 
@@ -861,15 +1377,14 @@ std::string MatchCleanerOrSpoofer(const std::wstring& text) {
     if (text.empty()) return {};
     static const std::vector<const wchar_t*> kTools = {
         L"ccleaner", L"bleachbit", L"privazer", L"wisediskcleaner", L"wise disk cleaner",
-        L"journaltrace", L"emptyrecyclebin", L"fileshredder", L"sdelete", L"eraser",
+        L"journaltrace", L"emptyrecyclebin", L"fileshredder", L"sdelete",
         L"usbdeview", L"regscanner", L"steam id changer", L"steamid changer",
         L"spoofer", L"volumeid", L"macchanger", L"mac changer",
-        L"extreme injector", L"xenos", L"processhacker", L"systeminformer", L"cheatengine",
-        L"cheat engine", L"hwid"
+        L"extreme injector", L"xenos", L"processhacker", L"systeminformer", L"hwid"
     };
     std::wstring lower = ToLower(text);
     for (const wchar_t* t : kTools) {
-        if (lower.find(t) != std::wstring::npos) {
+        if (ContainsWordBoundary(lower, t)) {
             return WideToUtf8(t);
         }
     }
@@ -882,10 +1397,8 @@ std::string FindCheatDomainInText(const std::string& textLower) {
         std::string dom(entry.domain);
         size_t pos = 0;
         while ((pos = textLower.find(dom, pos)) != std::string::npos) {
-            bool leftOk = (pos == 0) || !(std::isalnum(static_cast<unsigned char>(textLower[pos - 1])) || textLower[pos - 1] == '-');
-            size_t endPos = pos + dom.size();
-            bool rightOk = (endPos >= textLower.size()) || !(std::isalnum(static_cast<unsigned char>(textLower[endPos])) || textLower[endPos] == '-');
-            if (leftOk && rightOk) {
+            const size_t endPos = pos + dom.size();
+            if (IsDomainLeftBoundary(textLower, pos) && IsDomainRightBoundary(textLower, endPos)) {
                 return dom;
             }
             pos += 1;
@@ -899,19 +1412,20 @@ std::vector<ProcessCheatFinding> ScanRunningProcessesForCheats(
     const std::vector<uint32_t>& excludePids
 ) {
     std::vector<ProcessCheatFinding> results;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) {
+    UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snap) {
         return results;
     }
 
     std::unordered_set<uint32_t> skipSet(excludePids.begin(), excludePids.end());
     skipSet.insert(selfPid);
 
-    std::wstring winDirLower = GetWindowsDirLower();
+    const std::wstring winDirLower = GetWindowsDirLower();
+    const std::wstring userProfileDir = GetKnownFolderDir(FOLDERID_Profile);
 
     PROCESSENTRY32W entry = {};
     entry.dwSize = sizeof(entry);
-    if (Process32FirstW(snap, &entry)) {
+    if (Process32FirstW(snap.Get(), &entry)) {
         do {
             if (skipSet.count(entry.th32ProcessID) > 0) {
                 continue;
@@ -920,14 +1434,16 @@ std::vector<ProcessCheatFinding> ScanRunningProcessesForCheats(
             std::wstring exePath = QueryProcessImagePath(entry.th32ProcessID);
             std::wstring exeName = !exePath.empty() ? fs::path(exePath).filename().wstring() : std::wstring(entry.szExeFile);
             std::wstring exeNameLower = ToLower(exeName);
-            std::wstring targetText = !exePath.empty() ? exePath : exeName;
 
-            // Пропускаем собственные системные процессы Windows (кроме точного имени чита или командной строки интерпретатора)
-            bool inWindowsDir = !exePath.empty() && StartsWithInsensitive(exePath, winDirLower + L"\\");
+            // Сопоставляем только по имени файла и относительному пути без %USERPROFILE% / C:\Users\<имя>
+            std::wstring relPath = !exePath.empty() ? StripUserProfilePrefix(exePath, userProfileDir) : exeName;
+            std::wstring matchTarget = !relPath.empty() ? relPath : exeName;
+
+            const bool inWindowsDir = !exePath.empty() && StartsWithInsensitive(exePath, winDirLower + L"\\");
             const bool isInterpreter = IsScriptInterpreterProcess(exeNameLower);
 
-            CheatMatchResult m = MatchCheatIndicators(targetText);
-            std::string cleanerHit = MatchCleanerOrSpoofer(targetText);
+            CheatMatchResult m = MatchCheatIndicators(matchTarget);
+            std::string cleanerHit = MatchCleanerOrSpoofer(matchTarget);
             std::string cmdNote;
             bool matchedViaCmd = false;
 
@@ -942,6 +1458,7 @@ std::vector<ProcessCheatFinding> ScanRunningProcessesForCheats(
                         m.shortNames.insert(m.shortNames.end(), cm.shortNames.begin(), cm.shortNames.end());
                         m.strongKeywords.insert(m.strongKeywords.end(), cm.strongKeywords.begin(), cm.strongKeywords.end());
                         m.genericKeywords.insert(m.genericKeywords.end(), cm.genericKeywords.begin(), cm.genericKeywords.end());
+                        m.Deduplicate();
                         if (cleanerHit.empty()) cleanerHit = cc;
                         std::string utfCmd = WideToUtf8(cmdLine);
                         cmdNote = utfCmd.size() > 140 ? (utfCmd.substr(0, 140) + "...") : utfCmd;
@@ -961,10 +1478,12 @@ std::vector<ProcessCheatFinding> ScanRunningProcessesForCheats(
                 sig = VerifyFileSignature(exePath);
             }
 
-            // Для подписанных программ не спамим на короткие алиасы/обычные ключевые слова (кроме интерпретаторов с подозрительным аргументом)
+            // Для подписанных программ не спамим на короткие алиасы/обычные ключевые слова
             if (sig.IsValid() && !m.HasStrongCheat() && !matchedViaCmd && cleanerHit.empty()) {
                 continue;
             }
+
+            const bool signedLegitAdmin = IsSignedLegitimateAdminTool(cleanerHit, sig);
 
             ProcessCheatFinding f;
             f.pid = entry.th32ProcessID;
@@ -976,47 +1495,75 @@ std::vector<ProcessCheatFinding> ScanRunningProcessesForCheats(
             }
 
             std::string rtTag;
+            std::string rtSummary;
+            bool rtHigh = false;
             if (!exePath.empty() && !sig.IsValid()) {
                 NonLuaArtifactInfo rt = InspectNonLuaArtifact(exePath, false);
                 rtTag = rt.FormatTags();
-                if (rt.hasCheatApiCombo && rt.isHighConfidence) {
-                    f.isHigh = true;
+                if (rt.hasCheatApiCombo) {
+                    rtSummary = rt.traitSummary;
+                    if (rt.isHighConfidence) {
+                        rtHigh = true;
+                    }
                 }
             }
 
+            m.Deduplicate();
             f.matches = std::move(m);
-            if (f.matches.HasStrongCheat() || f.isHigh) {
+            if (f.matches.HasStrongCheat() || rtHigh) {
                 f.isHigh = true;
-                f.reason = matchedViaCmd
-                    ? ("Интерпретатор запущен с чит-скриптом/аргументом (" + f.matches.FormatSummary() + ")")
-                    : ("Запущенный процесс совпадает с известным читом (" + f.matches.FormatSummary() + ")");
+                if (f.matches.HasStrongCheat()) {
+                    f.reason = matchedViaCmd
+                        ? ("Интерпретатор запущен с чит-скриптом/аргументом (" + f.matches.FormatSummary() + ")")
+                        : ("Запущенный процесс совпадает с известным читом (" + f.matches.FormatSummary() + ")");
+                    if (!rtSummary.empty()) f.reason += " · маркеры: " + rtSummary;
+                } else {
+                    f.reason = "Обнаружены признаки не-Lua чита: " + rtSummary;
+                    if (f.matches.HasAny()) f.reason += " · " + f.matches.FormatSummary();
+                }
+                if (!cleanerHit.empty()) {
+                    f.reason += " · утилита: «" + cleanerHit + "»";
+                }
+            } else if (signedLegitAdmin && !matchedViaCmd && f.matches.strongKeywords.empty() && f.matches.shortNames.empty()) {
+                // Подписанная системная/админ-утилита — Info-уровень вместо WARN
+                f.isHigh = false;
+                f.isWarn = false;
+                f.reason = "Подписанная системная утилита («" + cleanerHit + "»)";
+                if (f.matches.HasAny()) f.reason += " · " + f.matches.FormatSummary();
             } else {
                 f.isWarn = true;
                 if (matchedViaCmd) {
-                    f.reason = "Подозрительный запуск через интерпретатор (" + f.matches.FormatSummary() + ")";
+                    f.reason = "Подозрительный запуск через интерпретатор";
+                    if (f.matches.HasAny()) f.reason += " (" + f.matches.FormatSummary() + ")";
+                    if (!cleanerHit.empty()) f.reason += " · утилита: «" + cleanerHit + "»";
                 } else if (!cleanerHit.empty()) {
-                    f.reason = "Запущена утилита очистки/спуфер/инжектор («" + cleanerHit + "»)";
+                    f.reason = (signedLegitAdmin ? "Подписанная системная утилита («" : "Запущена утилита очистки/спуфер/инжектор («")
+                               + cleanerHit + (signedLegitAdmin ? "»)" : "»)");
+                    if (f.matches.HasAny()) f.reason += " · " + f.matches.FormatSummary();
                 } else {
                     f.reason = "Подозрительный процесс (" + f.matches.FormatSummary() + ")";
                 }
+                if (!rtSummary.empty()) f.reason += " · маркеры: " + rtSummary;
             }
             if (!rtTag.empty()) f.reason += " · [" + rtTag + "]";
             if (!cmdNote.empty()) f.reason += " · cmd: " + cmdNote;
             results.push_back(std::move(f));
-        } while (Process32NextW(snap, &entry));
+        } while (Process32NextW(snap.Get(), &entry));
     }
-
-    CloseHandle(snap);
 
     std::sort(results.begin(), results.end(), [](const ProcessCheatFinding& a, const ProcessCheatFinding& b) {
         if (a.isHigh != b.isHigh) return a.isHigh > b.isHigh;
+        if (a.isWarn != b.isWarn) return a.isWarn > b.isWarn;
         return ToLower(a.exeName) < ToLower(b.exeName);
     });
 
     return results;
 }
 
-std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checkerExeDir) {
+std::vector<UserFileFinding> ScanUserFoldersForCheats(
+    const std::wstring& checkerExeDir,
+    std::vector<std::string>* outWarnings
+) {
     std::vector<UserFileFinding> findings;
 
     struct ScanRoot {
@@ -1038,23 +1585,48 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
     addRoot(L"Рабочий стол", GetKnownFolderDir(FOLDERID_Desktop));
     addRoot(L"Temp", GetTempDirNormalized());
 
-    std::wstring checkerDirLower = ToLower(NormalizePath(checkerExeDir));
-    std::error_code ec;
+    const std::wstring checkerDirLower = ToLower(NormalizePath(checkerExeDir));
     constexpr int kMaxDepth = 3;
     constexpr size_t kMaxVisitedPerRoot = 15000;
+    constexpr size_t kMaxDeepInspectPerRoot = 250;
 
     for (const auto& root : roots) {
         size_t visited = 0;
         size_t deepInspected = 0;
-        constexpr size_t kMaxDeepInspectPerRoot = 250;
+        size_t ioErrors = 0;
+        bool hitVisitedCap = false;
+        bool hitDepthCap = false;
+        bool hitDeepCap = false;
+
+        std::error_code ec;
         fs::recursive_directory_iterator it(
             root.path,
             fs::directory_options::skip_permission_denied,
             ec
         );
+        if (ec) {
+            if (outWarnings) {
+                outWarnings->push_back("Не удалось открыть «" + WideToUtf8(root.label) + "»: " + ec.message());
+            }
+            ec.clear();
+            continue;
+        }
         fs::recursive_directory_iterator end;
 
-        while (it != end && visited < kMaxVisitedPerRoot) {
+        auto advance = [&]() {
+            ec.clear();
+            it.increment(ec);
+            if (ec) {
+                ++ioErrors;
+                ec.clear();
+            }
+        };
+
+        while (it != end) {
+            if (visited >= kMaxVisitedPerRoot) {
+                hitVisitedCap = true;
+                break;
+            }
             ++visited;
             const auto& entry = *it;
 
@@ -1062,25 +1634,36 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
             std::wstring name = entry.path().filename().wstring();
             std::wstring nameLower = ToLower(name);
 
+            ec.clear();
+            const bool isDir = entry.is_directory(ec);
+            if (ec) {
+                ++ioErrors;
+                ec.clear();
+                advance();
+                continue;
+            }
+
             // Пропускаем папку самого чекера и наши временные копии истории
             if ((!checkerDirLower.empty() && StartsWithInsensitive(fullPath, checkerDirLower + L"\\")) ||
                 (!checkerDirLower.empty() && ToLower(fullPath) == checkerDirLower) ||
                 nameLower.rfind(L"gmc_tmp_hist_", 0) == 0) {
-                if (entry.is_directory(ec)) {
+                if (isDir) {
                     it.disable_recursion_pending();
                 }
-                it.increment(ec);
+                advance();
                 continue;
             }
 
             if (it.depth() >= kMaxDepth) {
+                if (isDir) {
+                    hitDepthCap = true;
+                }
                 it.disable_recursion_pending();
             }
 
-            if (entry.is_directory(ec)) {
-                // Проверяем имя без расширения, чтобы расширение .lua само по себе не срабатывало на слово "lua"
-            std::wstring stem = entry.path().stem().wstring();
-            CheatMatchResult m = MatchCheatIndicators(stem);
+            if (isDir) {
+                std::wstring stem = entry.path().stem().wstring();
+                CheatMatchResult m = MatchCheatIndicators(stem);
                 if (m.HasStrongCheat()) {
                     UserFileFinding f;
                     f.name = name;
@@ -1092,26 +1675,25 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
                     f.reason = "Папка совпадает с названием чита (" + f.matches.FormatSummary() + ")";
                     findings.push_back(std::move(f));
                 }
-                it.increment(ec);
+                advance();
                 continue;
             }
 
-            if (!entry.is_regular_file(ec)) {
-                it.increment(ec);
+            ec.clear();
+            const bool isReg = entry.is_regular_file(ec);
+            if (ec || !isReg) {
+                if (ec) {
+                    ++ioErrors;
+                    ec.clear();
+                }
+                advance();
                 continue;
             }
 
             std::wstring ext = ToLower(entry.path().extension().wstring());
 
-            // Проверка маскировки: файл .txt/.png/.jpg/.ahk/.py/.js/.lua/.jar/.ct и др., внутри которого PE-заголовок MZ/PE!
-            bool isDisguiseExt = (ext == L".txt" || ext == L".png" || ext == L".jpg" || ext == L".jpeg" ||
-                                  ext == L".webp" || ext == L".bmp" || ext == L".mp3" || ext == L".wav" ||
-                                  ext == L".dat" || ext == L".cfg" || ext == L".log" || ext == L".ini" ||
-                                  ext == L".bin" || ext == L".json" || ext == L".xml" ||
-                                  ext == L".lua" || ext == L".py" || ext == L".pyw" || ext == L".ahk" ||
-                                  ext == L".ah2" || ext == L".au3" || ext == L".js" || ext == L".ts" ||
-                                  ext == L".jar" || ext == L".ct");
-            if (isDisguiseExt && FileStartsWithPeMagic(fullPath)) {
+            // Проверка маскировки: файл с не-исполняемым расширением, внутри которого PE-заголовок MZ/PE
+            if (IsDisguiseCandidateExt(ext) && FileStartsWithPeMagic(fullPath)) {
                 UserFileFinding df;
                 df.name = name;
                 df.path = fullPath;
@@ -1121,25 +1703,24 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
                 df.riskLevel = 2; // HIGH
                 df.reason = "МАСКИРОВКА: расширение " + WideToUtf8(ext) + ", но внутри исполняемый PE-файл (MZ/PE)!";
                 findings.push_back(std::move(df));
-                it.increment(ec);
+                advance();
                 continue;
             }
 
             bool isHighValueExt = false;
             if (!IsTargetUserExtension(ext, isHighValueExt)) {
-                it.increment(ec);
+                advance();
                 continue;
             }
 
             const bool isNativeBin = IsNativeBinaryExt(ext);
             const bool isScript = IsScriptExtension(ext) && ext != L".lua";
 
-            // Проверяем имя без расширения, чтобы расширение .lua само по себе не срабатывало на слово "lua"
             std::wstring stem = entry.path().stem().wstring();
             CheatMatchResult m = MatchCheatIndicators(stem);
             std::string cleanerHit = MatchCleanerOrSpoofer(stem);
 
-            // Проверка PE VersionInfo (OriginalFilename / PDB) для неподписанных бинарников (ловит переименованные читы!)
+            // Проверка PE VersionInfo (OriginalFilename / PDB) для неподписанных бинарников
             std::string peMetaHint;
             SignatureInfo sig;
             bool sigChecked = false;
@@ -1152,6 +1733,7 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
                     CheatMatchResult mm = MatchCheatIndicators(combined);
                     if (mm.HasStrongCheat()) {
                         m.strongNames.insert(m.strongNames.end(), mm.strongNames.begin(), mm.strongNames.end());
+                        m.Deduplicate();
                         peMetaHint = " [метаданные PE: " + WideToUtf8(meta.originalFilename.empty() ? meta.pdbPath : meta.originalFilename) + "]";
                     }
                     if (cleanerHit.empty()) {
@@ -1160,38 +1742,48 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
                 }
             }
 
-            // Глубокий анализ содержимого для не-Lua читов (C#/.NET, PyInstaller/Nuitka, AHK, AutoIt, Go, Rust, Nim, Node, Java, PowerShell, .ct)
+            // Глубокий анализ содержимого для не-Lua читов
             NonLuaArtifactInfo rtInfo;
             const bool shouldInspectContent = (isNativeBin && (!sigChecked || !sig.IsValid())) || isScript || (ext == L".jar");
-            if (shouldInspectContent && (m.HasAny() || !cleanerHit.empty() || deepInspected < kMaxDeepInspectPerRoot)) {
-                if (!m.HasAny() && cleanerHit.empty()) ++deepInspected;
-                rtInfo = InspectNonLuaArtifact(fullPath, isScript);
+            if (shouldInspectContent) {
+                if (m.HasAny() || !cleanerHit.empty()) {
+                    rtInfo = InspectNonLuaArtifact(fullPath, isScript);
+                } else if (deepInspected < kMaxDeepInspectPerRoot) {
+                    ++deepInspected;
+                    rtInfo = InspectNonLuaArtifact(fullPath, isScript);
+                } else {
+                    hitDeepCap = true;
+                }
             }
 
             if (!m.HasAny() && cleanerHit.empty() && !rtInfo.hasCheatApiCombo) {
-                it.increment(ec);
-                continue;
-            }
-
-            int risk = -1;
-            if (m.HasStrongCheat() || (rtInfo.hasCheatApiCombo && rtInfo.isHighConfidence)) {
-                risk = 2; // HIGH
-            } else if (!m.strongKeywords.empty() || !m.shortNames.empty() || !cleanerHit.empty() || rtInfo.hasCheatApiCombo) {
-                risk = 1; // WARN
-            } else if (isHighValueExt || m.genericKeywords.size() >= 2) {
-                risk = 0; // INFO
-            }
-
-            if (risk < 0) {
-                it.increment(ec);
+                advance();
                 continue;
             }
 
             if (!sigChecked && isNativeBin) {
                 sig = VerifyFileSignature(fullPath);
+                sigChecked = true;
+            }
+            const bool signedLegitAdmin = IsSignedLegitimateAdminTool(cleanerHit, sig);
+
+            int risk = -1;
+            if (m.HasStrongCheat() || (rtInfo.hasCheatApiCombo && rtInfo.isHighConfidence)) {
+                risk = 2; // HIGH
+            } else if (!m.strongKeywords.empty() || !m.shortNames.empty() || rtInfo.hasCheatApiCombo) {
+                risk = 1; // WARN
+            } else if (!cleanerHit.empty()) {
+                risk = signedLegitAdmin ? 0 : 1;
+            } else if (isHighValueExt || m.genericKeywords.size() >= 2) {
+                risk = 0; // INFO (общие слова остаются контекстными)
+            }
+
+            if (risk < 0) {
+                advance();
+                continue;
             }
             if (sig.IsValid() && risk < 2 && cleanerHit.empty() && !rtInfo.hasCheatApiCombo) {
-                it.increment(ec);
+                advance();
                 continue;
             }
 
@@ -1204,24 +1796,33 @@ std::vector<UserFileFinding> ScanUserFoldersForCheats(const std::wstring& checke
             if (risk >= 1 || isHighValueExt) {
                 f.sha256 = ComputeFileSha256(fullPath);
             }
+            m.Deduplicate();
             f.matches = std::move(m);
             f.riskLevel = risk;
-            std::string rtTag = rtInfo.FormatTags();
-            std::string tagSuffix = rtTag.empty() ? "" : (" [" + rtTag + "]");
-            if (rtInfo.hasCheatApiCombo && !f.matches.HasStrongCheat()) {
-                f.reason = "Обнаружены признаки не-Lua чита" + tagSuffix + ": " + rtInfo.traitSummary + peMetaHint;
-            } else if (risk == 2) {
-                f.reason = "Файл совпадает с известным читом (" + f.matches.FormatSummary() + ")" + tagSuffix + peMetaHint;
-            } else if (!cleanerHit.empty()) {
-                f.reason = "Утилита очистки/спуфер/инжектор («" + cleanerHit + "») в " + WideToUtf8(root.label) + tagSuffix;
-            } else if (risk == 1) {
-                f.reason = "Подозрительное имя файла в " + WideToUtf8(root.label) + " (" + f.matches.FormatSummary() + ")" + tagSuffix + peMetaHint;
-            } else {
-                f.reason = "Совпадение по общим словам (" + f.matches.FormatSummary() + ")" + tagSuffix;
-            }
+            f.reason = FormatUserFileReason(f.matches, cleanerHit, rtInfo, peMetaHint, root.label, risk, signedLegitAdmin);
             findings.push_back(std::move(f));
 
-            it.increment(ec);
+            advance();
+        }
+
+        if (outWarnings) {
+            const std::string labelUtf8 = WideToUtf8(root.label);
+            if (hitVisitedCap) {
+                outWarnings->push_back("В «" + labelUtf8 + "» достигнут лимит " +
+                                       std::to_string(kMaxVisitedPerRoot) + " элементов — часть файлов не проверена.");
+            }
+            if (hitDepthCap) {
+                outWarnings->push_back("В «" + labelUtf8 + "» достигнута максимальная глубина вложенности (" +
+                                       std::to_string(kMaxDepth) + ").");
+            }
+            if (hitDeepCap) {
+                outWarnings->push_back("В «" + labelUtf8 + "» достигнут лимит глубокого анализа содержимого (" +
+                                       std::to_string(kMaxDeepInspectPerRoot) + " файлов).");
+            }
+            if (ioErrors > 0) {
+                outWarnings->push_back("В «" + labelUtf8 + "» пропущено недоступных записей: " +
+                                       std::to_string(ioErrors) + ".");
+            }
         }
     }
 
@@ -1239,16 +1840,39 @@ std::vector<std::wstring> EnumerateLocalDrives() {
     std::vector<std::wstring> drives;
     wchar_t buf[512] = {};
     DWORD len = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(buf)) - 1, buf);
-    if (len == 0) {
+    if (len == 0 || len >= std::size(buf) - 1) {
         return drives;
     }
     for (const wchar_t* p = buf; *p != L'\0'; p += wcslen(p) + 1) {
         UINT dtype = GetDriveTypeW(p);
-        if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
+        if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE || dtype == DRIVE_RAMDISK) {
             drives.emplace_back(p); // например "C:\\", "D:\\"
         }
     }
     return drives;
+}
+
+bool HasCanonicalDrivePrefix(const std::wstring& fullPathLower, const wchar_t* suffixAfterColonSlash) {
+    if (fullPathLower.size() < 3 || fullPathLower[1] != L':' || fullPathLower[2] != L'\\') {
+        return false;
+    }
+    const size_t suffixLen = wcslen(suffixAfterColonSlash);
+    if (fullPathLower.size() < 3 + suffixLen) {
+        return false;
+    }
+    if (fullPathLower.compare(3, suffixLen, suffixAfterColonSlash) != 0) {
+        return false;
+    }
+    const size_t endPos = 3 + suffixLen;
+    return endPos == fullPathLower.size() || fullPathLower[endPos] == L'\\';
+}
+
+bool IsPathEqualOrUnder(const std::wstring& pathLower, const std::wstring& rootLower) {
+    if (rootLower.empty()) return false;
+    return pathLower == rootLower ||
+           (pathLower.size() > rootLower.size() &&
+            pathLower[rootLower.size()] == L'\\' &&
+            pathLower.compare(0, rootLower.size(), rootLower) == 0);
 }
 
 bool ShouldSkipDirectoryOnFullScan(
@@ -1256,53 +1880,68 @@ bool ShouldSkipDirectoryOnFullScan(
     const std::wstring& nameLower,
     const std::wstring& winDirLower,
     const std::wstring& checkerDirLower,
-    const std::wstring& gameRootLower
+    const std::wstring& gameRootLower,
+    const std::wstring& localAppDataLower,
+    const std::wstring& roamingAppDataLower,
+    const std::wstring& programDataLower
 ) {
-    if (!checkerDirLower.empty() &&
-        (fullPathLower == checkerDirLower ||
-         fullPathLower.rfind(checkerDirLower + L"\\", 0) == 0)) {
-        return true;
-    }
-    if (!gameRootLower.empty() &&
-        (fullPathLower == gameRootLower ||
-         fullPathLower.rfind(gameRootLower + L"\\", 0) == 0)) {
-        return true;
-    }
-    if (!winDirLower.empty() &&
-        (fullPathLower == winDirLower ||
-         fullPathLower.rfind(winDirLower + L"\\", 0) == 0)) {
+    if (IsPathEqualOrUnder(fullPathLower, checkerDirLower) ||
+        IsPathEqualOrUnder(fullPathLower, gameRootLower) ||
+        IsPathEqualOrUnder(fullPathLower, winDirLower)) {
         return true;
     }
 
-    // Системные и кэш-каталоги, дающие огромный объём шума и тормоза
-    static const std::unordered_set<std::wstring> kSkipNames = {
+    // Защищённые/служебные каталоги ОС (по каноническому префиксу корня диска)
+    static const wchar_t* const kOsPrefixes[] = {
         L"$recycle.bin",
         L"system volume information",
         L"recovery",
         L"perflogs",
-        L"windowsapps",
-        L"node_modules",
-        L".git",
-        L"__pycache__",
-        L"winsxs",
-        L"shadercache",
-        L"code cache",
-        L"gpucache",
-        L"service worker",
-        L"package cache",
-        L"windows.old"
+        L"windows.old",
+        L"windows\\winsxs",
+        L"windows\\installer",
+        L"windows\\softwaredistribution",
+        L"program files\\windowsapps"
     };
-    if (kSkipNames.find(nameLower) != kSkipNames.end()) {
-        return true;
+    for (const wchar_t* pref : kOsPrefixes) {
+        if (HasCanonicalDrivePrefix(fullPathLower, pref)) {
+            return true;
+        }
     }
 
-    // Не сканируем огромную папку Steam workshop/downloading и кэш браузеров
+    const bool inAppData = IsPathEqualOrUnder(fullPathLower, localAppDataLower) ||
+                           IsPathEqualOrUnder(fullPathLower, roamingAppDataLower) ||
+                           fullPathLower.find(L"\\appdata\\") != std::wstring::npos;
+    const bool inProgramData = IsPathEqualOrUnder(fullPathLower, programDataLower) ||
+                               fullPathLower.find(L"\\programdata\\") != std::wstring::npos;
+    const bool inSteamCache = fullPathLower.find(L"\\steamapps\\downloading") != std::wstring::npos ||
+                              fullPathLower.find(L"\\steamapps\\shadercache") != std::wstring::npos ||
+                              fullPathLower.find(L"\\steam\\") != std::wstring::npos;
+
     if (fullPathLower.find(L"\\steamapps\\downloading") != std::wstring::npos ||
         fullPathLower.find(L"\\steamapps\\shadercache") != std::wstring::npos ||
         fullPathLower.find(L"\\programdata\\microsoft\\") != std::wstring::npos ||
         fullPathLower.find(L"\\programdata\\package cache") != std::wstring::npos) {
         return true;
     }
+
+    // Общие кэш/dev-имена пропускаем ТОЛЬКО внутри AppData/ProgramData/Steam, чтобы не терять D:\.git или C:\Tools\node_modules
+    if (inAppData || inProgramData || inSteamCache) {
+        static const std::unordered_set<std::wstring> kCacheNames = {
+            L"node_modules",
+            L".git",
+            L"__pycache__",
+            L"code cache",
+            L"gpucache",
+            L"service worker",
+            L"package cache",
+            L"shadercache"
+        };
+        if (kCacheNames.find(nameLower) != kCacheNames.end()) {
+            return true;
+        }
+    }
+
     return false;
 }
 
@@ -1320,12 +1959,15 @@ DriveScanResult ScanAllDrivesForCheats(
     const std::wstring winDirLower = GetWindowsDirLower();
     const std::wstring checkerDirLower = ToLower(NormalizePath(checkerExeDir));
     const std::wstring gameRootLower = ToLower(NormalizePath(gameRoot));
+    const std::wstring localAppDataLower = ToLower(GetEnvDir(L"LOCALAPPDATA"));
+    const std::wstring roamingAppDataLower = ToLower(GetEnvDir(L"APPDATA"));
+    const std::wstring programDataLower = ToLower(GetEnvDir(L"PROGRAMDATA"));
 
     constexpr int kMaxDepth = 7;
     constexpr size_t kMaxEntriesPerDrive = 250000;
+    constexpr size_t kMaxPeMagicChecksPerDrive = 4000;
+    constexpr uint64_t kMaxDisguiseCheckBytes = 20ULL * 1024ULL * 1024ULL;
     auto lastNotify = std::chrono::steady_clock::now();
-
-    std::error_code ec;
 
     for (const auto& drive : res.drivesScanned) {
         if (cancelFlag && cancelFlag->load()) {
@@ -1342,16 +1984,19 @@ DriveScanResult ScanAllDrivesForCheats(
         }
 
         size_t visitedOnDrive = 0;
+        size_t peMagicChecked = 0;
         bool hitLimit = false;
+        bool hitDepthLimit = false;
 
         struct DirNode {
             std::wstring path;
             int depth;
         };
-        std::vector<DirNode> stack;
-        stack.push_back({ NormalizePath(drive), 0 });
+        // BFS: сначала обходим верхние пользовательские каталоги на всех дисках
+        std::deque<DirNode> queue;
+        queue.push_back({ NormalizePath(drive), 0 });
 
-        while (!stack.empty()) {
+        while (!queue.empty()) {
             if (cancelFlag && cancelFlag->load()) {
                 res.canceled = true;
                 break;
@@ -1361,23 +2006,27 @@ DriveScanResult ScanAllDrivesForCheats(
                 break;
             }
 
-            DirNode cur = std::move(stack.back());
-            stack.pop_back();
+            DirNode cur = std::move(queue.front());
+            queue.pop_front();
+
+            const std::wstring curLower = ToLower(cur.path);
+            const bool inProgramFiles = HasCanonicalDrivePrefix(curLower, L"program files") ||
+                                        HasCanonicalDrivePrefix(curLower, L"program files (x86)");
 
             std::wstring pattern = cur.path;
             if (!pattern.empty() && pattern.back() != L'\\') pattern.push_back(L'\\');
             pattern.push_back(L'*');
 
             WIN32_FIND_DATAW fd = {};
-            HANDLE hFind = FindFirstFileExW(
+            UniqueFindHandle hFind(FindFirstFileExW(
                 pattern.c_str(),
                 FindExInfoBasic,
                 &fd,
                 FindExSearchNameMatch,
                 nullptr,
                 FIND_FIRST_EX_LARGE_FETCH
-            );
-            if (hFind == INVALID_HANDLE_VALUE) {
+            ));
+            if (!hFind) {
                 continue;
             }
 
@@ -1424,7 +2073,9 @@ DriveScanResult ScanAllDrivesForCheats(
                         continue;
                     }
                     std::wstring fullPathLower = ToLower(fullPath);
-                    if (ShouldSkipDirectoryOnFullScan(fullPathLower, nameLower, winDirLower, checkerDirLower, gameRootLower)) {
+                    if (ShouldSkipDirectoryOnFullScan(
+                            fullPathLower, nameLower, winDirLower, checkerDirLower, gameRootLower,
+                            localAppDataLower, roamingAppDataLower, programDataLower)) {
                         continue;
                     }
 
@@ -1442,7 +2093,9 @@ DriveScanResult ScanAllDrivesForCheats(
                     }
 
                     if (cur.depth < kMaxDepth) {
-                        stack.push_back({ std::move(fullPath), cur.depth + 1 });
+                        queue.push_back({ std::move(fullPath), cur.depth + 1 });
+                    } else {
+                        hitDepthLimit = true;
                     }
                     continue;
                 }
@@ -1452,50 +2105,120 @@ DriveScanResult ScanAllDrivesForCheats(
                     continue;
                 }
                 std::wstring ext = ToLower(name.substr(dotPos));
+                std::wstring stem = name.substr(0, dotPos);
+                const uint64_t fileSize = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) |
+                                          static_cast<uint64_t>(fd.nFileSizeLow);
+
                 bool isHighValueExt = false;
-                if (!IsTargetUserExtension(ext, isHighValueExt)) {
+                const bool isTargetExt = IsTargetUserExtension(ext, isHighValueExt);
+                const bool isDisguiseExt = IsDisguiseCandidateExt(ext);
+
+                CheatMatchResult m;
+                std::string cleanerHit;
+                bool indicatorsEvaluated = false;
+                auto ensureIndicators = [&]() {
+                    if (!indicatorsEvaluated) {
+                        indicatorsEvaluated = true;
+                        m = MatchCheatIndicators(stem);
+                        cleanerHit = MatchCleanerOrSpoofer(stem);
+                    }
+                };
+
+                // Проверка маскировки PE под не-исполняемое расширение для небольших/подозрительных файлов
+                if (isDisguiseExt && fileSize >= 512 && fileSize <= kMaxDisguiseCheckBytes) {
+                    ensureIndicators();
+                    const bool hasNameHint = m.HasAny() || !cleanerHit.empty();
+                    const bool checkByArea = !inProgramFiles && peMagicChecked < kMaxPeMagicChecksPerDrive;
+                    if (hasNameHint || checkByArea) {
+                        if (!hasNameHint) {
+                            ++peMagicChecked;
+                        }
+                        if (FileStartsWithPeMagic(fullPath)) {
+                            UserFileFinding df;
+                            df.name = name;
+                            df.path = fullPath;
+                            df.folderLabel = driveLabel;
+                            df.isDirectory = false;
+                            df.sha256 = ComputeFileSha256(fullPath);
+                            df.matches = std::move(m);
+                            df.riskLevel = 2;
+                            df.reason = "МАСКИРОВКА: расширение " + WideToUtf8(ext) +
+                                        ", но внутри исполняемый PE-файл (MZ/PE)!";
+                            if (df.matches.HasAny()) {
+                                df.reason += " · " + df.matches.FormatSummary();
+                            }
+                            if (!cleanerHit.empty()) {
+                                df.reason += " · утилита: «" + cleanerHit + "»";
+                            }
+                            res.findings.push_back(std::move(df));
+                            continue;
+                        }
+                    }
+                }
+
+                if (!isTargetExt) {
                     continue;
                 }
 
-                std::wstring stem = name.substr(0, dotPos);
-                CheatMatchResult m = MatchCheatIndicators(stem);
-                std::string cleanerHit = MatchCleanerOrSpoofer(stem);
+                ensureIndicators();
+                const bool isNativeBin = IsNativeBinaryExt(ext);
                 if (!m.HasAny() && cleanerHit.empty()) {
                     continue;
                 }
 
+                // Для совпавших неподписанных EXE/DLL читаем PE VersionInfo / PDB
+                SignatureInfo sig;
+                bool sigChecked = false;
+                std::string peMetaHint;
+                if (isNativeBin) {
+                    sig = VerifyFileSignature(fullPath);
+                    sigChecked = true;
+                    if (!sig.IsValid() && !m.HasStrongCheat()) {
+                        PeMetadata meta = ReadPeMetadata(fullPath);
+                        std::wstring combined = meta.originalFilename + L" " + meta.internalName + L" " +
+                                                meta.productName + L" " + meta.pdbPath;
+                        CheatMatchResult mm = MatchCheatIndicators(combined);
+                        if (mm.HasStrongCheat()) {
+                            m.strongNames.insert(m.strongNames.end(), mm.strongNames.begin(), mm.strongNames.end());
+                            m.Deduplicate();
+                            peMetaHint = " [метаданные PE: " + WideToUtf8(meta.originalFilename.empty() ? meta.pdbPath : meta.originalFilename) + "]";
+                        }
+                        if (cleanerHit.empty()) {
+                            cleanerHit = MatchCleanerOrSpoofer(combined);
+                        }
+                    }
+                }
+
+                const bool signedLegitAdmin = IsSignedLegitimateAdminTool(cleanerHit, sig);
+
                 int risk = -1;
-                const bool isBin = IsNativeBinaryExt(ext) || ext == L".jar";
                 if (m.HasStrongCheat()) {
                     risk = 2;
-                } else if (!m.strongKeywords.empty() || !m.shortNames.empty() || !cleanerHit.empty()) {
+                } else if (!m.strongKeywords.empty() || !m.shortNames.empty()) {
                     risk = 1;
+                } else if (!cleanerHit.empty()) {
+                    risk = signedLegitAdmin ? 0 : 1;
                 } else if (m.genericKeywords.size() >= 2) {
-                    risk = isBin ? 1 : 0;
+                    risk = 0; // общие слова остаются строго Info-уровнем
                 }
                 if (risk < 0) {
                     continue;
                 }
 
-                SignatureInfo sig;
-                if (IsNativeBinaryExt(ext)) {
-                    sig = VerifyFileSignature(fullPath);
-                    if (sig.IsValid() && risk < 2 && cleanerHit.empty()) {
-                        continue;
-                    }
+                if (sigChecked && sig.IsValid() && risk < 2 && cleanerHit.empty()) {
+                    continue;
                 }
 
-                // Определение языка / упаковщика только для уже сработавших файлов (без нагрузки на обход дисков)
-                std::string tagSuffix;
-                std::string apiHint;
+                NonLuaArtifactInfo rtInfo;
                 const bool isScr = IsScriptExtension(ext) && ext != L".lua";
-                if ((IsNativeBinaryExt(ext) && !sig.IsValid()) || isScr || ext == L".jar") {
-                    NonLuaArtifactInfo rt = InspectNonLuaArtifact(fullPath, isScr);
-                    std::string rtTag = rt.FormatTags();
-                    if (!rtTag.empty()) tagSuffix = " [" + rtTag + "]";
-                    if (rt.hasCheatApiCombo) {
-                        if (rt.isHighConfidence) risk = 2;
-                        apiHint = " · маркеры: " + rt.traitSummary;
+                if ((isNativeBin && !sig.IsValid()) || isScr || ext == L".jar") {
+                    rtInfo = InspectNonLuaArtifact(fullPath, isScr);
+                    if (rtInfo.hasCheatApiCombo) {
+                        if (rtInfo.isHighConfidence) {
+                            risk = 2;
+                        } else if (risk < 1) {
+                            risk = 1;
+                        }
                     }
                 }
 
@@ -1508,27 +2231,24 @@ DriveScanResult ScanAllDrivesForCheats(
                 if (risk >= 1 || isHighValueExt) {
                     f.sha256 = ComputeFileSha256(fullPath);
                 }
+                m.Deduplicate();
                 f.matches = std::move(m);
                 f.riskLevel = risk;
-                if (risk == 2) {
-                    f.reason = "Файл совпадает с известным читом (" + f.matches.FormatSummary() + ")" + tagSuffix + apiHint;
-                } else if (!cleanerHit.empty()) {
-                    f.reason = "Утилита очистки/спуфер/инжектор («" + cleanerHit + "») на " + WideToUtf8(driveLabel) + tagSuffix + apiHint;
-                } else if (risk == 1) {
-                    f.reason = "Подозрительный файл на " + WideToUtf8(driveLabel) + " (" + f.matches.FormatSummary() + ")" + tagSuffix + apiHint;
-                } else {
-                    f.reason = "Совпадение по 2+ словам (" + f.matches.FormatSummary() + ")" + tagSuffix + apiHint;
-                }
+                f.reason = FormatUserFileReason(f.matches, cleanerHit, rtInfo, peMetaHint, driveLabel, risk, signedLegitAdmin);
                 res.findings.push_back(std::move(f));
-            } while (FindNextFileW(hFind, &fd));
-
-            FindClose(hFind);
+            } while (FindNextFileW(hFind.Get(), &fd));
         }
 
+        if (hitLimit || hitDepthLimit) {
+            res.truncated = true;
+        }
         if (hitLimit) {
             res.warnings.push_back("На диске " + WideToUtf8(drive) + " достигнут лимит " +
-                                   std::to_string(kMaxEntriesPerDrive) + " элементов (глубина до " +
-                                   std::to_string(kMaxDepth) + ").");
+                                   std::to_string(kMaxEntriesPerDrive) + " элементов — сканирование диска усечено.");
+        }
+        if (hitDepthLimit) {
+            res.warnings.push_back("На диске " + WideToUtf8(drive) + " достигнута максимальная глубина " +
+                                   std::to_string(kMaxDepth) + " — более глубокие каталоги не обходились.");
         }
         if (res.canceled) {
             break;
@@ -1552,8 +2272,6 @@ BrowserScanResult ScanBrowserHistoryForCheatDomains() {
     std::wstring roamingApp = GetEnvDir(L"APPDATA");
 
     std::map<std::string, AggregatedHit> agg;
-    size_t tempCounter = 0;
-    std::error_code ec;
 
     auto scanChromiumRoot = [&](const std::wstring& browserName, const std::wstring& userDataDir, bool directProfile) {
         if (userDataDir.empty() || !DirectoryExists(userDataDir)) {
@@ -1563,21 +2281,33 @@ BrowserScanResult ScanBrowserHistoryForCheatDomains() {
             std::wstring db = userDataDir + L"\\History";
             if (FileExists(db)) {
                 ++res.profilesScanned;
-                ScanSingleHistoryDb(sqlite, db, browserName, L"Default", false, ++tempCounter, agg, res.downloads, res.warnings);
+                ScanSingleHistoryDb(sqlite, db, browserName, L"Default", false, agg, res.downloads, res.warnings, res.clearedProfiles);
             }
             return;
         }
-        for (const auto& entry : fs::directory_iterator(userDataDir, fs::directory_options::skip_permission_denied, ec)) {
-            if (!entry.is_directory(ec)) continue;
-            std::wstring profile = entry.path().filename().wstring();
-            std::wstring pLower = ToLower(profile);
-            if (pLower != L"default" && pLower.rfind(L"profile ", 0) != 0 && pLower != L"guest profile") {
+        std::error_code ec;
+        fs::directory_iterator it(userDataDir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            ec.clear();
+            return;
+        }
+        fs::directory_iterator end;
+        for (; it != end; ec.clear(), it.increment(ec)) {
+            if (ec) {
+                ec.clear();
                 continue;
             }
-            std::wstring db = entry.path().wstring() + L"\\History";
+            ec.clear();
+            if (!it->is_directory(ec) || ec) {
+                ec.clear();
+                continue;
+            }
+            std::wstring profile = it->path().filename().wstring();
+            std::wstring db = it->path().wstring() + L"\\History";
+            // Сканируем любой подкаталог с файлом History (Default, Profile N, Guest Profile, System Profile и др.)
             if (FileExists(db)) {
                 ++res.profilesScanned;
-                ScanSingleHistoryDb(sqlite, db, browserName, profile, false, ++tempCounter, agg, res.downloads, res.warnings);
+                ScanSingleHistoryDb(sqlite, db, browserName, profile, false, agg, res.downloads, res.warnings, res.clearedProfiles);
             }
         }
     };
@@ -1586,13 +2316,28 @@ BrowserScanResult ScanBrowserHistoryForCheatDomains() {
         if (profilesDir.empty() || !DirectoryExists(profilesDir)) {
             return;
         }
-        for (const auto& entry : fs::directory_iterator(profilesDir, fs::directory_options::skip_permission_denied, ec)) {
-            if (!entry.is_directory(ec)) continue;
-            std::wstring profile = entry.path().filename().wstring();
-            std::wstring db = entry.path().wstring() + L"\\places.sqlite";
+        std::error_code ec;
+        fs::directory_iterator it(profilesDir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            ec.clear();
+            return;
+        }
+        fs::directory_iterator end;
+        for (; it != end; ec.clear(), it.increment(ec)) {
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            ec.clear();
+            if (!it->is_directory(ec) || ec) {
+                ec.clear();
+                continue;
+            }
+            std::wstring profile = it->path().filename().wstring();
+            std::wstring db = it->path().wstring() + L"\\places.sqlite";
             if (FileExists(db)) {
                 ++res.profilesScanned;
-                ScanSingleHistoryDb(sqlite, db, browserName, profile, true, ++tempCounter, agg, res.downloads, res.warnings);
+                ScanSingleHistoryDb(sqlite, db, browserName, profile, true, agg, res.downloads, res.warnings, res.clearedProfiles);
             }
         }
     };

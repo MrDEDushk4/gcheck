@@ -1,0 +1,6 @@
+# Сохраняем точные байты baseline-файлов и их ECDSA-подписей (без преобразования LF/CRLF)
+baselines/*.txt -text
+baselines/*.txt.sig -text
+*.bat text eol=crlf
+*.ps1 text eol=utf-8
+*.sh text eol=lf

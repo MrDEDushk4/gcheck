@@ -66,13 +66,10 @@ target_link_libraries(gmod_dll_checker_gui PRIVATE
     ${GMC_CORE_LIBS}
     comctl32
     comdlg32
-    ole32
-    shell32
     gdi32
     gdiplus
     shlwapi
     winmm
-    user32
 )
 
 if(MSVC)
@@ -82,10 +79,24 @@ if(MSVC)
             /utf-8
             /EHsc
             /permissive-
+            /sdl
+            /GS
+            /guard:cf
         )
         # Статическая линковка рантайма (/MT), чтобы .exe работал без установки VC++ Redistributable
         set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        # Обязательный запрос прав администратора (UAC requireAdministrator) при запуске
-        target_link_options(${target} PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+        # Явные флаги защиты бинарника + ограничение загрузки импортов System32 (0x800) + UAC
+        target_link_options(${target} PRIVATE
+            "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'"
+            "/guard:cf"
+            "/DYNAMICBASE"
+            "/HIGHENTROPYVA"
+            "/NXCOMPAT"
+            "/CETCOMPAT"
+            "/DEPENDENTLOADFLAG:0x800"
+            "/RELEASE"
+            "/Brepro"
+            "/PDBALTPATH:%_PDB%"
+        )
     endforeach()
 endif()

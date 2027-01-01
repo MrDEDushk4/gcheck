@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'; img-src 'none'; object-src 'none';">
 <title>gcheck — Отчёт</title>
 <style>
   :root {
@@ -95,6 +97,18 @@
     border: 1px solid #6b5626;
     color: var(--wa);
     font-size: 12px;
+    word-break: break-word;
+  }
+  .note.err-note {
+    background: var(--hibg);
+    border-color: #753434;
+    color: var(--hi);
+  }
+  .sha {
+    margin-top: 3px;
+    font-size: 10.5px;
+    color: var(--mut);
+    word-break: break-all;
   }
   .err {
     margin: 24px 16px;
@@ -165,14 +179,29 @@
 </div>
 <div id="notice"></div>
 <div id="content" class="wrap"></div>
-<footer id="ftr">Данные переданы в #fragment ссылки и расшифрованы локально в браузере (на сервер GitHub ничего не отправляется).</footer>
+<footer id="ftr">Данные переданы в #fragment ссылки: они сжаты (deflate-raw, НЕ зашифрованы) и распакованы локально в браузере (на сервер GitHub #fragment не отправляется). При открытии через сокращатель ссылок (clck.ru / tinyurl.com) полный URL с отчётом проходил через этот сторонний сервис. Клиентский отчёт и SHA-256 не имеют криптографической подписи и не гарантируют подлинность против локального администратора.</footer>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
+  const MAX_HASH_LEN = 65536;
+  const MAX_INFLATE_BYTES = 1024 * 1024;
+  const MAX_RENDER_ROWS = 500;
+  const BIDI_CTL_RE = /[\u0000-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+  const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+  const cleanText = v => String(v ?? '').replace(BIDI_CTL_RE, '');
+  const isSafeNonNegInt = v => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  const nonEmptyStr = v => typeof v === 'string' && cleanText(v).trim().length > 0;
+
   const b64urlToBytes = s => {
-    s = s.replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    const bin = atob(s);
+    if (!s || s.length > MAX_HASH_LEN) {
+      throw new Error('Размер данных ссылки превышает допустимый лимит (64 КиБ).');
+    }
+    if (!B64URL_RE.test(s) || s.length % 4 === 1) {
+      throw new Error('Некорректный формат Base64URL в ссылке.');
+    }
+    let b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bin = atob(b64);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
@@ -180,43 +209,127 @@
   const showErr = msg => {
     $('verdict').textContent = 'НЕТ ДАННЫХ';
     $('verdict').style.color = '#e85c5c';
+    $('counts').textContent = '';
+    $('meta').textContent = '';
+    $('notice').textContent = '';
     const d = document.createElement('div');
     d.className = 'err';
-    d.textContent = msg;
-    $('content').innerHTML = '';
+    d.textContent = cleanText(msg);
+    $('content').textContent = '';
     $('content').appendChild(d);
+  };
+  const addNotice = (msg, isError = false) => {
+    const n = document.createElement('div');
+    n.className = isError ? 'note err-note' : 'note';
+    n.textContent = cleanText(msg);
+    $('notice').appendChild(n);
   };
   async function inflateRaw(bytes) {
     if (typeof DecompressionStream === 'undefined') {
       throw new Error('Браузер не поддерживает DecompressionStream. Обновите Chrome / Safari / Firefox.');
     }
     const ds = new DecompressionStream('deflate-raw');
-    const w = ds.writable.getWriter();
-    w.write(bytes);
-    w.close();
-    return await new Response(ds.readable).text();
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+    let aborted = false;
+    let writeErr = null;
+
+    const writePromise = (async () => {
+      try {
+        await writer.write(bytes);
+        await writer.close();
+      } catch (err) {
+        if (!aborted) writeErr = err;
+      }
+    })();
+
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_INFLATE_BYTES) {
+          aborted = true;
+          await reader.cancel('size limit exceeded').catch(() => {});
+          await writer.abort('size limit exceeded').catch(() => {});
+          throw new Error('Превышен допустимый размер распакованных данных (1 МиБ).');
+        }
+        chunks.push(value);
+      }
+    } catch (err) {
+      aborted = true;
+      await writer.abort('read failed').catch(() => {});
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+    await writePromise;
+    if (writeErr) throw writeErr;
+
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const ch of chunks) {
+      merged.set(ch, offset);
+      offset += ch.byteLength;
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(merged);
   }
+
   const RISK_TXT = ['INFO', 'WARN', 'HIGH'];
+  const TRUNC_LABELS = [
+    [1 << 0, 'часть строк отброшена'],
+    [1 << 1, 'пути усечены или опущены'],
+    [1 << 2, 'текстовые поля усечены'],
+    [1 << 3, 'SHA-256 хэши усечены или опущены'],
+    [1 << 4, 'метаданные (nonce / пропущенные секции) усечены'],
+    [1 << 5, 'секунды в метке времени усечены'],
+    [1 << 6, 'ВСЕ строки отброшены (только сводка)']
+  ];
+  const KNOWN_TRUNC_MASK = TRUNC_LABELS.reduce((acc, [bit]) => acc | bit, 0);
+
+  // Невалидный r[0] трактуем как WARN (fail-safe) вместо скрытого INFO
+  const getRowRisk = r => {
+    const v = r[0];
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 2) return v;
+    return 1;
+  };
+
   let rows = [];
   let filter = 'all';
+  let searchTimer = null;
 
   function renderTable() {
     const q = $('q').value.trim().toLowerCase();
     const filtered = rows.filter(r => {
-      const rv = r[0] | 0;
+      const rv = getRowRisk(r);
       if (filter === '2' && rv !== 2) return false;
       if (filter === '1' && rv < 1) return false;
       if (!q) return true;
-      return r.slice(1).some(v => String(v || '').toLowerCase().includes(q));
+      for (let i = 1; i <= 4; i++) {
+        if (cleanText(r[i] ?? '').toLowerCase().includes(q)) return true;
+      }
+      if (r.length > 5 && typeof r[5] === 'string' && cleanText(r[5]).toLowerCase().includes(q)) {
+        return true;
+      }
+      return false;
     });
     const wrap = $('content');
-    wrap.innerHTML = '';
+    wrap.textContent = '';
     if (!filtered.length) {
       const p = document.createElement('p');
       p.className = 'meta';
       p.textContent = 'По выбранному фильтру записей нет.';
       wrap.appendChild(p);
       return;
+    }
+    if (filtered.length > MAX_RENDER_ROWS) {
+      const capNote = document.createElement('div');
+      capNote.className = 'note';
+      capNote.style.margin = '0 0 10px 0';
+      capNote.textContent = `Показаны первые ${MAX_RENDER_ROWS} из ${filtered.length} записей. Уточните поиск или выберите фильтр HIGH / WARN+.`;
+      wrap.appendChild(capNote);
     }
     const tbl = document.createElement('table');
     const thead = document.createElement('thead');
@@ -229,8 +342,10 @@
     thead.appendChild(hr);
     tbl.appendChild(thead);
     const tbody = document.createElement('tbody');
-    for (const r of filtered) {
-      const rv = Math.max(0, Math.min(2, r[0] | 0));
+    const limit = Math.min(filtered.length, MAX_RENDER_ROWS);
+    for (let idx = 0; idx < limit; idx++) {
+      const r = filtered[idx];
+      const rv = getRowRisk(r);
       const tr = document.createElement('tr');
       tr.className = 'r' + rv;
       const td0 = document.createElement('td');
@@ -240,7 +355,14 @@
       for (let i = 1; i <= 4; i++) {
         const td = document.createElement('td');
         if (i === 4) td.className = 'mono';
-        td.textContent = r[i] || '';
+        td.textContent = cleanText(r[i] ?? '');
+        if (i === 4 && r.length > 5 && typeof r[5] === 'string' && r[5].length > 0) {
+          const shaClean = cleanText(r[5]);
+          const shaDiv = document.createElement('div');
+          shaDiv.className = 'sha';
+          shaDiv.textContent = 'SHA-256: ' + shaClean;
+          td.appendChild(shaDiv);
+        }
         tr.appendChild(td);
       }
       tbody.appendChild(tr);
@@ -250,54 +372,191 @@
   }
 
   async function main() {
-    const hash = location.hash ? location.hash.slice(1).trim() : '';
-    if (!hash) {
-      showErr('В ссылке нет данных отчёта. Отсканируйте QR-код из окна gcheck после завершения проверки.');
-      return;
-    }
-    let data;
     try {
+      const hash = location.hash ? location.hash.slice(1).trim() : '';
+      if (!hash) {
+        showErr('В ссылке нет данных отчёта. Отсканируйте QR-код из окна gcheck после завершения проверки.');
+        return;
+      }
+      if (hash.length > MAX_HASH_LEN) {
+        showErr('Размер данных в ссылке превышает допустимый лимит (64 КиБ).');
+        return;
+      }
+
       const text = await inflateRaw(b64urlToBytes(hash));
-      data = JSON.parse(text);
-    } catch (e) {
-      showErr('Не удалось расшифровать отчёт: ' + (e && e.message ? e.message : e));
-      return;
-    }
-    const h = data.h | 0, w = data.w | 0, inf = data.i | 0, ok = data.o | 0;
-    const verd = h > 0 ? 'HIGH DETECTED' : (w > 0 ? 'WARNINGS FOUND' : 'CLEAN');
-    $('verdict').textContent = verd;
-    $('verdict').style.color = h > 0 ? '#e85c5c' : (w > 0 ? '#deae48' : '#68ba7a');
-    $('counts').textContent = `HIGH: ${h}   WARN: ${w}   INFO: ${inf}   OK: ${ok}`;
+      const data = JSON.parse(text);
 
-    const parts = [];
-    if (data.t) parts.push(data.t);
-    if (data.b) parts.push(`ветка: ${data.b}${data.id ? ' (' + data.id + ')' : ''}`);
-    if (data.bl) parts.push(`база: ${data.bl}`);
-    if (data.up) parts.push(`uptime: ${data.up}`);
-    parts.push(`admin: ${data.a ? 'да' : 'нет'}`);
-    if (data.n) parts.push(`nonce: ${data.n}`);
-    if (data.s) parts.push(`exe SHA: ${data.s}`);
-    if (data.c) parts.push(`отчёт SHA: ${data.c}`);
-    $('meta').textContent = parts.join(' | ');
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('Некорректный формат JSON (ожидается объект).');
+      }
+      if (data.v !== 1) {
+        throw new Error('Неподдерживаемая версия формата отчёта.');
+      }
+      if (!isSafeNonNegInt(data.h) || !isSafeNonNegInt(data.w) ||
+          !isSafeNonNegInt(data.i) || !isSafeNonNegInt(data.o)) {
+        throw new Error('Некорректные счётчики в отчёте.');
+      }
+      if (data.e !== undefined && !isSafeNonNegInt(data.e)) {
+        throw new Error('Некорректное поле общего числа записей (e).');
+      }
+      if (!Array.isArray(data.r)) {
+        throw new Error('Отсутствует или повреждён список записей (r).');
+      }
+      for (const row of data.r) {
+        if (!Array.isArray(row)) {
+          throw new Error('Обнаружена некорректная запись в списке (r).');
+        }
+      }
 
-    rows = Array.isArray(data.r) ? data.r : [];
-    const totalImp = data.e | 0;
-    if (totalImp > rows.length) {
-      const n = document.createElement('div');
-      n.className = 'note';
-      n.textContent = `В QR-код поместились ${rows.length} из ${totalImp} важных записей (приоритет: HIGH → WARN → INFO). Для полного списка откройте HTML-файл на ПК.`;
-      $('notice').appendChild(n);
-    }
-    document.querySelectorAll('.toolbar button').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.toolbar button').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        filter = btn.dataset.f;
-        renderTable();
+      rows = data.r;
+      const repH = data.h, repW = data.w, repI = data.i, ok = data.o;
+      const totalImp = data.e !== undefined ? data.e : rows.length;
+
+      let actH = 0, actW = 0, actI = 0, badRiskRows = 0;
+      for (const r of rows) {
+        const rawRisk = r[0];
+        if (!(typeof rawRisk === 'number' && Number.isSafeInteger(rawRisk) && rawRisk >= 0 && rawRisk <= 2)) {
+          badRiskRows++;
+        }
+        const rv = getRowRisk(r);
+        if (rv === 2) actH++;
+        else if (rv === 1) actW++;
+        else actI++;
+      }
+
+      const truncVal = isSafeNonNegInt(data.tr) ? data.tr : 0;
+      const truncBad = data.tr !== undefined && !isSafeNonNegInt(data.tr);
+      const dropH = isSafeNonNegInt(data.dh) ? data.dh : 0;
+      const dropW = isSafeNonNegInt(data.dw) ? data.dw : 0;
+      const dropI = isSafeNonNegInt(data.di) ? data.di : 0;
+      const dropsBad = (data.dh !== undefined && !isSafeNonNegInt(data.dh)) ||
+                       (data.dw !== undefined && !isSafeNonNegInt(data.dw)) ||
+                       (data.di !== undefined && !isSafeNonNegInt(data.di));
+
+      const rowsTruncated = totalImp > rows.length || (truncVal & (1 << 0)) !== 0 || (truncVal & (1 << 6)) !== 0 ||
+                            dropH > 0 || dropW > 0 || dropI > 0;
+      const countMismatch = (actH > repH || actW > repW || actI > repI) ||
+                            (!rowsTruncated && (actH !== repH || actW !== repW || actI !== repI || rows.length !== totalImp)) ||
+                            (rowsTruncated && (actH + dropH !== repH || actW + dropW !== repW || actI + dropI !== repI) &&
+                             (dropH > 0 || dropW > 0 || dropI > 0));
+
+      const dispH = Math.max(repH, actH);
+      const dispW = Math.max(repW, actW);
+      const dispI = Math.max(repI, actI);
+
+      const hasT = nonEmptyStr(data.t);
+      const hasBl = nonEmptyStr(data.bl);
+      const hasN = nonEmptyStr(data.n);
+      const hasS = nonEmptyStr(data.s);
+      const hasC = nonEmptyStr(data.c);
+      const skInvalid = data.sk !== undefined && !Array.isArray(data.sk);
+      const skipped = Array.isArray(data.sk) ? data.sk.map(x => cleanText(x).trim()).filter(Boolean) : [];
+      const missingMeta = [];
+      if (!hasT) missingMeta.push('t');
+      if (!hasBl) missingMeta.push('bl');
+      if (!hasN) missingMeta.push('n');
+      if (!hasS) missingMeta.push('s');
+      if (!hasC) missingMeta.push('c');
+
+      const isIncomplete = (data.inc === 1) || missingMeta.length > 0 || skipped.length > 0 || skInvalid;
+
+      let verd;
+      let verdColor;
+      if (dispH > 0) {
+        verd = isIncomplete ? 'HIGH DETECTED · НЕПОЛНАЯ ПРОВЕРКА' : 'HIGH DETECTED';
+        verdColor = '#e85c5c';
+      } else if (dispW > 0) {
+        verd = isIncomplete ? 'WARNINGS FOUND · НЕПОЛНАЯ ПРОВЕРКА' : 'WARNINGS FOUND';
+        verdColor = '#deae48';
+      } else if (isIncomplete) {
+        verd = 'INCOMPLETE / НЕПОЛНАЯ ПРОВЕРКА';
+        verdColor = '#deae48';
+      } else {
+        verd = 'CLEAN';
+        verdColor = '#68ba7a';
+      }
+      $('verdict').textContent = verd;
+      $('verdict').style.color = verdColor;
+      $('counts').textContent = `HIGH: ${dispH}   WARN: ${dispW}   INFO: ${dispI}   OK: ${ok}`;
+
+      const parts = [];
+      parts.push(`время: ${hasT ? cleanText(data.t) : 'MISSING'}`);
+      if (nonEmptyStr(data.b)) {
+        parts.push(`ветка: ${cleanText(data.b)}${nonEmptyStr(data.id) ? ' (' + cleanText(data.id) + ')' : ''}`);
+      }
+      parts.push(`база: ${hasBl ? cleanText(data.bl) : 'MISSING'}`);
+      if (nonEmptyStr(data.up)) parts.push(`uptime: ${cleanText(data.up)}`);
+      parts.push(`admin: ${data.a === 1 ? 'да' : 'нет'}`);
+      parts.push(`nonce: ${hasN ? cleanText(data.n) : 'MISSING'}`);
+      parts.push(`exe SHA: ${hasS ? cleanText(data.s) : 'MISSING'}`);
+      parts.push(`отчёт SHA: ${hasC ? cleanText(data.c) : 'MISSING'}`);
+      if (data.wla === 1 || (isSafeNonNegInt(data.wl) && data.wl > 0)) {
+        const wlCount = isSafeNonNegInt(data.wl) ? String(data.wl) : '?';
+        parts.push(`whitelist: активен (скрыто: ${wlCount})`);
+      }
+      $('meta').textContent = parts.join(' | ');
+
+      $('notice').textContent = '';
+      if (countMismatch || badRiskRows > 0 || truncBad || dropsBad) {
+        const reasons = [];
+        if (countMismatch) reasons.push(`счётчики (HIGH=${repH}, WARN=${repW}, INFO=${repI}, e=${totalImp}) не совпадают со строками (HIGH=${actH}, WARN=${actW}, INFO=${actI}, получено=${rows.length})`);
+        if (badRiskRows > 0) reasons.push(`некорректный уровень риска у ${badRiskRows} строк (отображены как WARN)`);
+        if (truncBad || dropsBad) reasons.push('некорректные поля усечения (tr/dh/dw/di)');
+        addNotice('ВНИМАНИЕ — целостность структуры нарушена: ' + reasons.join('; ') + '.', true);
+      }
+
+      if (isIncomplete) {
+        const incReasons = [];
+        if (data.inc === 1) incReasons.push('флаг неполного сканирования (inc=1)');
+        if (missingMeta.length > 0) incReasons.push('отсутствуют метаданные/база: ' + missingMeta.join(', '));
+        if (skipped.length > 0) incReasons.push('пропущены секции: ' + skipped.join(', '));
+        if (skInvalid) incReasons.push('некорректный список пропущенных секций (sk)');
+        addNotice('НЕПОЛНАЯ ПРОВЕРКА: ' + incReasons.join('; ') + '. Результат нельзя считать чистым (CLEAN).');
+      }
+
+      if (data.wla === 1 && isSafeNonNegInt(data.wl) && data.wl > 0) {
+        addNotice(`Активен whitelist: подавлено записей — ${data.wl}.`);
+      }
+
+      if (truncVal > 0 || totalImp > rows.length || dropH > 0 || dropW > 0 || dropI > 0) {
+        const tDesc = [];
+        for (const [bit, label] of TRUNC_LABELS) {
+          if ((truncVal & bit) !== 0) tDesc.push(label);
+        }
+        const unknownBits = truncVal & ~KNOWN_TRUNC_MASK;
+        if (unknownBits !== 0) {
+          tDesc.push('доп. флаги: 0x' + unknownBits.toString(16));
+        }
+        if (totalImp > rows.length && tDesc.length === 0) {
+          tDesc.push('часть строк отброшена');
+        }
+        const dropParts = [];
+        if (dropH > 0) dropParts.push(`HIGH=${dropH}`);
+        if (dropW > 0) dropParts.push(`WARN=${dropW}`);
+        if (dropI > 0) dropParts.push(`INFO=${dropI}`);
+        let msg = `Отчёт усечён (${rows.length} из ${totalImp} записей, приоритет: HIGH → WARN → INFO)`;
+        if (tDesc.length > 0) msg += ': ' + tDesc.join(', ');
+        if (dropParts.length > 0) msg += '. Отброшено: ' + dropParts.join(', ');
+        msg += '. Для полного списка откройте HTML-файл на ПК.';
+        addNotice(msg, dropH > 0 || (truncVal & (1 << 6)) !== 0);
+      }
+
+      document.querySelectorAll('.toolbar button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.toolbar button').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          filter = btn.dataset.f;
+          renderTable();
+        });
       });
-    });
-    $('q').addEventListener('input', renderTable);
-    renderTable();
+      $('q').addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(renderTable, 120);
+      });
+      renderTable();
+    } catch (e) {
+      showErr('Не удалось распаковать отчёт: ' + cleanText(e && e.message ? e.message : e));
+    }
   }
   main();
 })();
