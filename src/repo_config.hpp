@@ -6,12 +6,11 @@ namespace gmc {
 
 // =========================================================================
 // Конфигурация GitHub-репозитория для README.md и эталонных баз (baselines/*.txt)
-// ВНИМАНИЕ: встроенные/загружаемые из ветки main baseline-файлы не имеют
-// встроенной асимметричной подписи — для полной защиты supply chain рекомендуется
-// перейти на релизные теги и проверку подписи Ed25519/Authenticode манифеста.
+// Подлинность скачиваемых baseline-файлов проверяется по ECDSA P-256 подписи
+// (baselines/<branch>.txt.sig) с публичным ключом из src/baseline_pubkey.hpp.
 // =========================================================================
-inline constexpr const wchar_t* kAppVersion = L"1.1.0";
-inline constexpr const char* kAppVersionAscii = "1.1.0";
+inline constexpr const wchar_t* kAppVersion = L"1.2.0";
+inline constexpr const char* kAppVersionAscii = "1.2.0";
 inline constexpr const wchar_t* kGithubRepoUrl = L"https://github.com/MrDEDushk4/gcheck";
 inline constexpr const wchar_t* kGithubGitBranch = L"main";
 
